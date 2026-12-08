@@ -56,6 +56,8 @@ export default {
     conn: {
         title: '集群',
         click_to_connect: '点击连接集群',
+        searchPlaceholder: '搜索名称、地址、用户名等',
+        noSearchResults: '没有匹配的连接',
         add: '添加集群',
         exportConn: '导出连接',
         importConn: '导入连接',

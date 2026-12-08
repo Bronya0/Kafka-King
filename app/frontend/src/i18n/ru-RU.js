@@ -39,6 +39,8 @@ export default {
     "conn": {
         "title": "Кластер",
         "click_to_connect": "Нажмите для подключения",
+        "searchPlaceholder": "Имя, адрес, пользователь…",
+        "noSearchResults": "Подходящих соединений нет",
         "add": "Добавить кластер",
         "exportConn": "Экспорт",
         "importConn": "Импорт",

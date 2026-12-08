@@ -20,26 +20,40 @@
     <n-flex vertical>
       <n-flex align="center">
         <h2>{{ t('conn.title') }}</h2>
-        <n-text>{{ t('common.count') }}：{{ Nodes?Nodes.length:0 }}</n-text>
-        <n-button tertiary type="primary" @click="addNewNode" :render-icon="renderIcon(AddFilled)">{{
-            t('conn.add')
-          }}
-        </n-button>
-        <n-button tertiary @click="exportConnects" :render-icon="renderIcon(FileDownloadOutlined)">
-          {{ t('conn.exportConn') }}
-        </n-button>
-        <n-button tertiary @click="importConnects" :render-icon="renderIcon(FileUploadOutlined)">
-          {{ t('conn.importConn') }}
-        </n-button>
+        <n-text>{{ t('common.count') }}：{{ searchTerms.length ? `${filteredNodes.length} / ${Nodes.length}` : Nodes.length }}</n-text>
+        <n-input
+            v-model:value="searchQuery"
+            clearable
+            :placeholder="t('conn.searchPlaceholder')"
+            :input-props="{'aria-label': t('conn.searchPlaceholder')}"
+            style="width: 280px; max-width: 100%;"
+        >
+          <template #prefix>
+            <n-icon :component="SearchOutlined"/>
+          </template>
+        </n-input>
+        <n-flex>
+          <n-button tertiary type="primary" @click="addNewNode" :render-icon="renderIcon(AddFilled)">
+            {{ t('conn.add') }}
+          </n-button>
+          <n-button tertiary @click="exportConnects" :render-icon="renderIcon(FileDownloadOutlined)">
+            {{ t('conn.exportConn') }}
+          </n-button>
+          <n-button tertiary @click="importConnects" :render-icon="renderIcon(FileUploadOutlined)">
+            {{ t('conn.importConn') }}
+          </n-button>
+        </n-flex>
       </n-flex>
       <n-spin :show="spin_loading" description="Connecting...">
 
-        <n-grid :x-gap="12" :y-gap="12" :cols="4">
-          <n-gi v-for="node in Nodes" :key="node.id">
-            <n-card :title="node.name" @click="selectNode(node)" hoverable class="conn_card">
-
+        <n-grid v-if="filteredNodes.length" :x-gap="12" :y-gap="12" cols="1 540:2 810:3 1080:4" responsive="self">
+          <n-gi v-for="node in filteredNodes" :key="node.id">
+            <n-card size="small" @click="selectNode(node)" hoverable class="conn_card">
+              <template #header>
+                <n-ellipsis>{{ node.name }}</n-ellipsis>
+              </template>
               <template #header-extra>
-                <n-space>
+                <n-space :size="8" :wrap="false">
                   <n-button @click.stop="editNode(node)" size="small">
                     {{ t('common.edit') }}
                   </n-button>
@@ -65,6 +79,11 @@
             </n-card>
           </n-gi>
         </n-grid>
+        <n-empty
+            v-else-if="searchTerms.length && !spin_loading"
+            :description="t('conn.noSearchResults')"
+            style="margin: 24px 0;"
+        />
       </n-spin>
     </n-flex>
 
@@ -268,7 +287,7 @@
 import {computed, onMounted, ref} from 'vue'
 import {NButton, useMessage} from 'naive-ui'
 import {renderIcon} from "../utils/common";
-import {AddFilled, CloseFilled, FileDownloadOutlined, FileUploadOutlined} from "@vicons/material";
+import {AddFilled, CloseFilled, FileDownloadOutlined, FileUploadOutlined, SearchOutlined} from "@vicons/material";
 import emitter, { setConnectName } from "../utils/eventBus";
 import {SetConnect, TestClient} from "../../wailsjs/go/service/Service";
 import {
@@ -287,6 +306,28 @@ const {t} = useI18n()
 const message = useMessage()
 
 const Nodes = ref([])
+const searchQuery = ref('')
+const searchTerms = computed(() => searchQuery.value?.toLowerCase().match(/\S+/g) ?? [])
+
+// 只索引连接元数据，密码和令牌不参与搜索。
+const searchableFields = [
+  'id', 'name', 'bootstrap_servers',
+  'tls', 'skipTLSVerify', 'tls_cert_file', 'tls_key_file', 'tls_ca_file',
+  'sasl', 'sasl_mechanism', 'sasl_user',
+  'use_kerberos', 'kerberos_user_keytab', 'kerberos_krb5_conf', 'Kerberos_user', 'Kerberos_realm', 'kerberos_service_name',
+  'use_ssh', 'ssh_host', 'ssh_port', 'ssh_user', 'ssh_key_file',
+]
+const searchableNodes = computed(() => Nodes.value.map(node => ({
+  node,
+  values: searchableFields.map(field => String(node[field] ?? '').toLowerCase()),
+})))
+const filteredNodes = computed(() => {
+  const terms = searchTerms.value
+  if (!terms.length) return Nodes.value
+  return searchableNodes.value
+      .filter(({values}) => terms.every(term => values.some(value => value.includes(term))))
+      .map(({node}) => node)
+})
 
 const showEditDrawer = ref(false)
 const currentNode = ref({
@@ -362,8 +403,8 @@ onMounted(() => {
 const refreshNodeList = async () => {
   spin_loading.value = true
   const config = await GetConfig()
-  // 去掉name为null的历史脏数据
-  Nodes.value = config.connects.filter(node => node.name !== null && node.name !== "")
+  // 过滤缺失名称的历史记录。
+  Nodes.value = (config.connects ?? []).filter(node => node?.name)
   spin_loading.value = false
 }
 
@@ -584,6 +625,10 @@ const SelectFile = async (key, pattern) => {
   border-color: #18a058 !important;
   --n-border-color: #18a058 !important;
   box-shadow: 0 6px 16px rgba(24, 160, 88, 0.16), 0 2px 6px rgba(0, 0, 0, 0.06);
+}
+
+.conn_card .n-card-header__main {
+  margin-inline-end: 8px;
 }
 
 .conn_card:hover .n-card-header__main {

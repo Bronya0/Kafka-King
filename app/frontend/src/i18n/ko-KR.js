@@ -39,6 +39,8 @@ export default {
     "conn": {
         "title": "클러스터",
         "click_to_connect": "클릭하여 연결",
+        "searchPlaceholder": "이름, 주소, 사용자 이름 등 검색",
+        "noSearchResults": "일치하는 연결이 없습니다",
         "add": "클러스터 추가",
         "exportConn": "내보내기",
         "importConn": "가져오기",

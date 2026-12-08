@@ -39,6 +39,8 @@ export default {
     "conn": {
         "title": "Cluster",
         "click_to_connect": "Click to connect",
+        "searchPlaceholder": "Search name, address, username…",
+        "noSearchResults": "No matching connections",
         "add": "Add Cluster",
         "exportConn": "Export",
         "importConn": "Import",

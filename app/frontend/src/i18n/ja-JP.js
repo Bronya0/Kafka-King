@@ -39,6 +39,8 @@ export default {
     "conn": {
         "title": "クラスタ",
         "click_to_connect": "クリックして接続",
+        "searchPlaceholder": "名前・アドレス・ユーザー名などで検索",
+        "noSearchResults": "一致する接続がありません",
         "add": "クラスタを追加",
         "exportConn": "エクスポート",
         "importConn": "インポート",

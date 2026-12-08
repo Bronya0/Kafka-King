@@ -36,12 +36,12 @@
                 <n-layout-sider
                     bordered
                     collapse-mode="width"
-                    :collapsed-width="60"
+                    :collapsed-width="sidebarWidth"
                     :collapsed="true"
                     style="--wails-draggable:drag"
                 >
                   <Aside
-                      :collapsed-width="60"
+                      :collapsed-width="sidebarWidth"
                       :value="activeItem.key"
                       :options="sideMenuOptions"
                   />
@@ -110,6 +110,7 @@ import koKR from "./i18n/ko-KR";
 import ruRU from "./i18n/ru-RU";
 
 const {t, locale} = useI18n()
+const sidebarWidth = 48
 
 let headerClass = shallowRef('darkTheme')
 let naive_language = shallowRef(zhCN)

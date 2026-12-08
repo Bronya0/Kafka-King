@@ -19,6 +19,7 @@
 <!--  https://www.naiveui.com/zh-CN/os-theme/components/menu-->
     <n-menu
         :mode="'vertical'"
+        :collapsed-icon-size="20"
         :value="props.value"
         @update:value="handleMenuSelect"
         :options="props.options"
@@ -39,9 +40,3 @@ const handleMenuSelect = (key, item) => {
 }
 
 </script>
-
-<style>
-.aside-btn .n-button .n-button__icon {
-  font-size: 22px;
-}
-</style>
