@@ -19,6 +19,7 @@ package service
 
 import (
 	"app/backend/types"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -31,6 +32,7 @@ import (
 	"github.com/hamba/avro/v2"
 	"github.com/twmb/franz-go/pkg/kfake"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
 	"github.com/twmb/franz-go/pkg/sr"
 	"github.com/twmb/franz-go/pkg/sr/srfake"
 )
@@ -184,6 +186,46 @@ func TestFakeProduceConsume(t *testing.T) {
 		t.Fatalf("expected 12 messages with empty group, got %d", len(res.Results))
 	}
 
+}
+
+func TestFakeProduceWithoutBatchCompression(t *testing.T) {
+	s, c := newFakeCluster(t, "topic-uncompressed")
+	t.Cleanup(func() { s.Close(context.Background()) })
+
+	batches := make(chan []byte, 1)
+	c.ControlKey(int16(kmsg.Produce), func(req kmsg.Request) (kmsg.Response, error, bool) {
+		produce := req.(*kmsg.ProduceRequest)
+		if len(produce.Topics) == 1 && len(produce.Topics[0].Partitions) == 1 {
+			batches <- bytes.Clone(produce.Topics[0].Partitions[0].Records)
+		}
+		c.DropControl()
+		return nil, nil, false
+	})
+
+	// An easily compressible payload makes franz-go's implicit Snappy observable.
+	value := strings.Repeat("compressible message ", 512)
+	mustOk(t, "Produce without compression", s.Produce("topic-uncompressed", "key", value, 0, 1, nil, "").Err)
+
+	var rawBatch []byte
+	select {
+	case rawBatch = <-batches:
+	default:
+		t.Fatal("did not capture a single-partition Produce request")
+	}
+	var batch kmsg.RecordBatch
+	if err := batch.ReadFrom(rawBatch); err != nil {
+		t.Fatalf("decode produced record batch: %v", err)
+	}
+	if codec := batch.Attributes & 0x7; codec != 0 {
+		t.Fatalf("batch compression codec = %d, want 0 (none)", codec)
+	}
+	var record kmsg.Record
+	if err := record.ReadFrom(batch.Records); err != nil {
+		t.Fatalf("decode uncompressed record: %v", err)
+	}
+	if string(record.Value) != value {
+		t.Fatal("uncompressed record value differs from the original message")
+	}
 }
 
 func TestFakeGzipRoundTrip(t *testing.T) {
@@ -596,4 +638,3 @@ func TestPrepareAlertMessage(t *testing.T) {
 		t.Fatalf("generated alert message is invalid JSON: %v, content: %s", err, msg)
 	}
 }
-

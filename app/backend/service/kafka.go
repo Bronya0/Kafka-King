@@ -348,6 +348,8 @@ func (k *Service) SetConnect(connectName string, conn map[string]any, isTest boo
 		config,
 		kgo.SeedBrokers(bootstrapServers...),
 		kgo.RecordPartitioner(newAutoPartitioner()),
+		// 发送页的压缩选项只作用于消息体，不额外启用 franz-go 默认的 Snappy 批次压缩（#117）。
+		kgo.ProducerBatchCompression(kgo.NoCompression()),
 	)
 
 	cl, err := kgo.NewClient(config...)
