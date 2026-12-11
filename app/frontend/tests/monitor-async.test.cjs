@@ -63,10 +63,16 @@ const selectLabel = { topics: 'inspection.topicPlaceholder', group: 'inspection.
 const topicList = (...names) => ({ err: '', results: names.map(topic => ({ topic })) });
 const groupList = (...names) => ({ err: '', results: names.map(Group => ({ Group })) });
 const offsets = (topic, lag) => ({
-  err: '', result: { end_map: { [topic]: { 0: { At: 100 + lag } } }, commit_map: { [topic]: { 0: { At: 100 } } } },
+  err: '', result: {
+    start_map: { [topic]: { 0: { At: 0 } } },
+    end_map: { [topic]: { 0: { At: 100 + lag } } },
+    commit_map: { [topic]: { 0: { At: 100 } } },
+  },
 });
 
-async function mount(t, { getTopics = () => topicList('orders', 'payments'), getGroups = () => groupList('g', 'other') } = {}) {
+async function mount(t, {
+  getTopics = () => topicList('orders', 'payments'), getGroups = () => groupList('g', 'other'), persist = () => {},
+} = {}) {
   const emitter = mitt();
   const polls = [], alerts = [], messages = [], charts = [];
   const timers = new Map();
@@ -75,10 +81,16 @@ async function mount(t, { getTopics = () => topicList('orders', 'payments'), get
     addEventListener: (name, listener) => listeners.set(name, listener),
     removeEventListener: name => listeners.delete(name),
   };
+  const alertKey = 'kafkaKingAlertConfig';
+  const storage = new Map([[alertKey, JSON.stringify({
+    enabled: true, threshold: 10, webhook_url: 'https://old.invalid', message_template: '{}',
+  })]]);
   const localStorage = {
-    getItem: key => key === 'kafkaKingAlertConfig' ? JSON.stringify({
-      enabled: true, threshold: 10, webhook_url: 'https://old.invalid', message_template: '{}',
-    }) : null,
+    getItem: key => storage.get(key) ?? null,
+    setItem(key, value) {
+      persist(key, value);
+      storage.set(key, value);
+    },
   };
   const modules = {
     vue,
@@ -153,17 +165,23 @@ async function mount(t, { getTopics = () => topicList('orders', 'payments'), get
   const select = name => find(el => el.tag === 'n-select' && el.props.placeholder === selectLabel[name]);
   const update = (el, value) => [el.props['onUpdate:value']].flat().forEach(fn => fn(value));
   const click = label => find(el => el.tag === 'button' && text(el) === label).props.onClick?.();
+  const webhookInput = () => find(el => el.props.placeholder === 'inspection.webhookUrlPlaceholder');
   return {
     emitter, polls, alerts, messages, charts, timers, listeners, unmount,
     selectTopics: (...topics) => update(select('topics'), topics),
     selectGroup: group => update(select('group'), group),
     choices: name => select(name).props.options.map(({ value }) => value),
     setIntervalValue: value => update(find(el => el.tag === 'n-input-number' && !el.props.placeholder), value),
-    async setWebhook(value) {
+    async openAlert() {
       click('inspection.alertConfig');
       await nextTick();
-      update(find(el => el.props.placeholder === 'inspection.webhookUrlPlaceholder'), value);
     },
+    setWebhook: value => update(webhookInput(), value),
+    draftWebhook: () => webhookInput().props.value,
+    savedWebhook: () => JSON.parse(storage.get(alertKey)).webhook_url,
+    saveAlert: () => click('common.save'),
+    cancelAlert: () => click('common.cancel'),
+    alertOpen: () => walk(root).some(el => el.tag === 'n-modal' && el.props.show),
     press: action => click(`inspection.${action}Inspection`),
     tick: () => [...timers.values()].forEach(({ run }) => run()),
     lag: () => charts[0].getOption().series.filter(Boolean).map(({ name, data }) => ({ name, data })),
@@ -171,8 +189,8 @@ async function mount(t, { getTopics = () => topicList('orders', 'payments'), get
   };
 }
 
-async function start(page) {
-  page.selectTopics('orders');
+async function start(page, topics = ['orders']) {
+  page.selectTopics(...topics);
   page.selectGroup('g');
   await nextTick();
   page.press('start');
@@ -272,10 +290,39 @@ test('clearing the interval and entering a new value does not schedule a zero-de
   assert.deepEqual([...page.timers.values()].map(({ delay }) => delay), [60000]);
 });
 
-test('editing the webhook does not send a pending sample to the new destination', async t => {
+test('an unsaved webhook edit never changes the live destination and cancellation discards it', async t => {
   const page = await mount(t);
   await start(page);
-  await page.setWebhook('https://new.invalid');
+  page.polls[0].resolve(offsets('orders', 1));
+  await flush();
+
+  await page.openAlert();
+  page.setWebhook('https://draft.invalid');
+  page.tick();
+  page.polls[1].resolve(offsets('orders', 20));
+  await flush();
+  assert.equal(page.alerts[0].config.webhook_url, 'https://old.invalid');
+  assert.equal(page.savedWebhook(), 'https://old.invalid');
+  page.alerts[0].resolve({ err: '' });
+  await flush();
+
+  page.cancelAlert();
+  await nextTick();
+  assert.equal(page.alertOpen(), false);
+  await page.openAlert();
+  assert.equal(page.draftWebhook(), 'https://old.invalid');
+});
+
+test('saving the webhook activates it for new samples but cannot reroute a pending sample', async t => {
+  const page = await mount(t);
+  await start(page);
+  await page.openAlert();
+  page.setWebhook('https://new.invalid');
+  page.saveAlert();
+  await nextTick();
+  assert.equal(page.savedWebhook(), 'https://new.invalid');
+  assert.equal(page.alertOpen(), false);
+
   page.polls[0].resolve(offsets('orders', 20));
   await flush();
   assert.deepEqual(page.lag(), [{ name: 'orders', data: [20] }]);
@@ -284,6 +331,57 @@ test('editing the webhook does not send a pending sample to the new destination'
   page.polls[1].resolve(offsets('orders', 30));
   await flush();
   assert.equal(page.alerts[0].config.webhook_url, 'https://new.invalid');
+  page.alerts[0].resolve({ err: '' });
+  await flush();
+});
+
+test('a failed webhook save keeps the draft open and continues using the previous settings', async t => {
+  const page = await mount(t, { persist: () => { throw new Error('storage unavailable'); } });
+  await page.openAlert();
+  page.setWebhook('https://draft.invalid');
+  page.saveAlert();
+  await nextTick();
+  assert.equal(page.alertOpen(), true);
+  assert.equal(page.draftWebhook(), 'https://draft.invalid');
+  assert.equal(page.savedWebhook(), 'https://old.invalid');
+  assert.deepEqual(page.messages, [['error', 'message.saveErr']]);
+
+  await start(page);
+  page.polls[0].resolve(offsets('orders', 20));
+  await flush();
+  assert.equal(page.alerts[0].config.webhook_url, 'https://old.invalid');
+  page.alerts[0].resolve({ err: '' });
+  await flush();
+});
+
+test('an empty retained partition with no commit does not trigger a lag alert', async t => {
+  const page = await mount(t);
+  await start(page);
+  page.polls[0].resolve({ err: '', result: {
+    start_map: { orders: { 0: { At: 1000 } } },
+    end_map: { orders: { 0: { At: 1000 } } },
+    commit_map: {},
+  } });
+  await flush();
+  assert.deepEqual(page.lag(), [{ name: 'orders', data: [0] }]);
+  assert.equal(page.alerts.length, 0);
+});
+
+test('lag is bounded per partition by retained offsets and matches the webhook totals', async t => {
+  const page = await mount(t);
+  await start(page, ['orders', 'payments']);
+  page.polls[0].resolve({ err: '', result: {
+    start_map: { orders: { 0: { At: 100 }, 1: { At: 200 }, 2: { At: 300 } }, payments: { 0: { At: 600 } } },
+    end_map: { orders: { 0: { At: 105 }, 1: { At: 208 }, 2: { At: 305 } }, payments: { 0: { At: 610 } } },
+    commit_map: { orders: { 0: { At: -1 }, 1: { At: 190 }, 2: { At: 310 } }, payments: { 0: { At: 603 } } },
+  } });
+  await flush();
+  assert.deepEqual(page.lag(), [{ name: 'orders', data: [13] }, { name: 'payments', data: [7] }]);
+  assert.equal(page.alerts.length, 1);
+  assert.equal(page.alerts[0].data.total_lag, 20);
+  assert.deepEqual(page.alerts[0].data.topic_lags, [{ topic_name: 'orders', lag: 13 }, { topic_name: 'payments', lag: 7 }]);
+  page.alerts[0].resolve({ err: '' });
+  await flush();
 });
 
 test('a webhook already in flight cannot show a stale success message after switching clusters', async t => {

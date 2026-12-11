@@ -375,6 +375,7 @@ func TestFakeLogDirsQuotasReassignments(t *testing.T) {
 
 func TestFakeACLs(t *testing.T) {
 	s, _ := newFakeCluster(t)
+	t.Cleanup(func() { s.Close(context.Background()) })
 	acl := map[string]any{
 		"principal":      "User:alice",
 		"resourceType":   "TOPIC",
@@ -386,10 +387,15 @@ func TestFakeACLs(t *testing.T) {
 	mustOk(t, "CreateAcl", s.CreateAcl(acl).Err)
 	got := s.GetAcls()
 	mustOk(t, "GetAcls", got.Err)
-	if len(got.Results) == 0 {
-		t.Fatal("expected at least one acl")
+	if len(got.Results) != 1 || got.Results[0].(map[string]any)["patternType"] != "LITERAL" {
+		t.Fatalf("expected one literal ACL by default, got %v", got.Results)
 	}
-	mustOk(t, "DeleteAcl", s.DeleteAcl(acl).Err)
+	mustOk(t, "DeleteAcl", s.DeleteAcl(got.Results[0].(map[string]any)).Err)
+	got = s.GetAcls()
+	mustOk(t, "GetAcls after delete", got.Err)
+	if len(got.Results) != 0 {
+		t.Fatalf("deleted rule still listed: %v", got.Results)
+	}
 }
 
 func TestFakeStreamMulti(t *testing.T) {

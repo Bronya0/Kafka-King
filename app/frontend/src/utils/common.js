@@ -86,14 +86,19 @@ export function formatBytes(bytes, decimals = 2) {
 }
 
 
+function encodeCsvField(value) {
+  const text = String(value ?? '')
+  return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text
+}
+
 // 创建 CSV 内容的函数
 export function createCsvContent(allData, columns) {
   // 过滤掉没有 title 的列
   columns = columns.filter(col => col.title !== undefined);
 
-  const headers = columns.map(col => col.title).join(',')
+  const headers = columns.map(col => encodeCsvField(col.title)).join(',')
   const rows = allData.map(row =>
-      columns.map(col => row[col.key]).join(',')
+      columns.map(col => encodeCsvField(row[col.key])).join(',')
   ).join('\n')
   return `${headers}\n${rows}`
 }
@@ -104,12 +109,17 @@ export function download_file(content, fileName, type) {
   const link = document.createElement('a')
   if (link.download !== undefined) {
     const url = URL.createObjectURL(blob)
-    link.setAttribute('href', url)
-    link.setAttribute('download', fileName)
-    link.style.visibility = 'hidden'
-    document.body.appendChild(link)
-    link.click()
-    document.body.removeChild(link)
+    try {
+      link.setAttribute('href', url)
+      link.setAttribute('download', fileName)
+      link.style.visibility = 'hidden'
+      document.body.appendChild(link)
+      link.click()
+    } finally {
+      link.remove()
+      // 给 WebView 留出启动下载的时间，避免过早释放 URL。
+      setTimeout(() => URL.revokeObjectURL(url), 1000)
+    }
   }
 }
 // 日期格式化函数

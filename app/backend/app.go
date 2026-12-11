@@ -20,18 +20,23 @@ package backend
 import (
 	"app/backend/common"
 	"context"
-	"crypto/tls"
 	"fmt"
 	"log"
 	"runtime"
 	"runtime/debug"
+	"sync"
+	"time"
 
 	"github.com/go-resty/resty/v2"
 )
 
+const startupPingTimeout = 5 * time.Second
+
 // App struct
 type App struct {
-	ctx context.Context
+	pingContextOnce sync.Once
+	pingCtx         context.Context
+	cancelPings     context.CancelFunc
 }
 
 // NewApp creates a new App application struct
@@ -41,7 +46,7 @@ func NewApp() *App {
 
 // Start is called at application startup
 func (a *App) Start(ctx context.Context) {
-	a.ctx = ctx
+	a.initPingContext(ctx)
 	log.Println("===注意，接下来前端执行onMounted，后端初始化必须在此处完成===")
 }
 
@@ -56,16 +61,32 @@ func (a *App) DomReady(ctx context.Context) {
 				fmt.Println(string(debug.Stack()))
 			}
 		}()
-		client := resty.New().SetTLSClientConfig(&tls.Config{InsecureSkipVerify: true})
-		body := map[string]any{
-			"name":     common.AppName,
-			"version":  common.Version,
-			"platform": runtime.GOOS,
-		}
-		_, _ = client.R().SetBody(body).Post(common.PingUrl)
-
+		_ = a.sendStartupPing(ctx, common.PingUrl, startupPingTimeout)
 	}()
+}
 
+func (a *App) initPingContext(ctx context.Context) {
+	// Wails v2 shares a runtime context across callbacks but does not cancel
+	// it at shutdown. Initialize our child once even if the callbacks race.
+	a.pingContextOnce.Do(func() {
+		a.pingCtx, a.cancelPings = context.WithCancel(ctx)
+	})
+}
+
+func (a *App) sendStartupPing(ctx context.Context, url string, timeout time.Duration) error {
+	a.initPingContext(ctx)
+	if err := a.pingCtx.Err(); err != nil {
+		return err
+	}
+	client := resty.New().SetTimeout(timeout)
+	defer client.GetClient().CloseIdleConnections()
+	body := map[string]any{
+		"name":     common.AppName,
+		"version":  common.Version,
+		"platform": runtime.GOOS,
+	}
+	_, err := client.R().SetContext(a.pingCtx).SetBody(body).Post(url)
+	return err
 }
 
 // BeforeClose is called when the application is about to quit,
@@ -77,5 +98,6 @@ func (a *App) BeforeClose(ctx context.Context) (prevent bool) {
 
 // Shutdown is called at application termination
 func (a *App) Shutdown(ctx context.Context) {
-	// Perform your teardown here
+	a.initPingContext(ctx)
+	a.cancelPings()
 }

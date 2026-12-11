@@ -13,7 +13,7 @@ const { descriptor, errors } = parse(readFileSync(filename, 'utf8'), { filename 
 assert.deepEqual(errors, []);
 const script = compileScript(descriptor, { id: 'consumer-test' });
 const { code } = transformSync(script.content, { format: 'cjs' });
-const load = new Function('require', 'module', 'localStorage', 'requestAnimationFrame', 'document', 'crypto',
+const load = new Function('require', 'module', 'localStorage', 'requestAnimationFrame', 'document', 'crypto', 'RegExp',
   `${code}\nreturn module.exports.default;`);
 const results = (...rows) => ({ err: '', results: rows });
 const state = (...streams) => ({ err: '', result: { streams } });
@@ -22,15 +22,19 @@ const row = Value => ({ Key: 'key', Value, Headers: '' });
 async function mount(t, overrides = {}) {
   const emitter = mitt();
   const events = mitt();
+  const switching = vue.ref(false);
   const storage = new Map([['kafkaKing:consumer:topic:A', 'topic-a'], ['kafkaKing:consumer:topic:B', 'topic-b']]);
   const localStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) };
   let name = 'A';
   let lastID = 0;
-  const calls = { consume: [], replay: [], start: [], stop: [], messages: [] };
+  const calls = { consume: [], replay: [], start: [], stop: [], messages: [], downloads: [] };
   const modules = {
     vue,
-    '../utils/eventBus': { __esModule: true, default: emitter, getConnectName: () => name },
-    '../utils/common': {},
+    '../utils/eventBus': { __esModule: true, default: emitter, connectionSwitching: switching, getConnectName: () => name },
+    '../utils/common': {
+      createCsvContent: rows => rows.map(r => r.Value).join('\n'),
+      download_file: (...args) => calls.downloads.push(args),
+    },
     '@vicons/material': {},
     'naive-ui': { useMessage: () => Object.fromEntries(['info', 'success', 'warning', 'error'].map(level => [level,
       msg => calls.messages.push([level, msg])])) },
@@ -58,7 +62,7 @@ async function mount(t, overrides = {}) {
   const component = load(path => {
     if (!(path in modules)) throw new Error(`Unexpected import ${path}`);
     return modules[path];
-  }, { exports: {} }, localStorage, cb => cb(), { querySelector: () => null }, { randomUUID: () => 'stream-' + ++lastID });
+  }, { exports: {} }, localStorage, cb => cb(), { querySelector: () => null }, { randomUUID: () => 'stream-' + ++lastID }, overrides.RegExp ?? RegExp);
   // Mount the real script with lifecycle hooks; only the platform UI and bindings are stubbed.
   const renderer = vue.createRenderer({ createComment() { return {}; }, insert() {}, remove() {} });
   let vm;
@@ -66,7 +70,7 @@ async function mount(t, overrides = {}) {
   app.mount({});
   t.after(() => app.unmount());
   await flush();
-  return { vm, calls, events, selectNode(next) { name = next; emitter.emit('selectNode', { name }); } };
+  return { vm, calls, events, switching, selectNode(next) { name = next; emitter.emit('selectNode', { name }); } };
 }
 
 test('late topic, group and stream state responses cannot restore the prior cluster', async t => {
@@ -174,4 +178,154 @@ test('direct consumption is available while loading groups and never requests an
   groups.resolve({ err: 'Group listing not permitted' });
   await flush();
   assert.equal(vm.select.value.selectedTopic, 'topic-a');
+});
+
+test('replay sends original bytes in capture order unless displayed text is selected', async t => {
+  const original = { ...row('displayed text'), Offset: 7, ReplayBytes: { Key: null, Value: 'AP8=' } };
+  const { vm, calls } = await mount(t, { consume: () => Promise.resolve(results(original, row('later'))) });
+  await vm.consume();
+  assert.deepEqual(vm.filter_messages.value.map(r => r.Value), ['later', 'displayed text']);
+  vm.openReplay();
+  await vm.doReplay();
+  assert.deepEqual(calls.replay[0], ['topic-a', [
+    { ...row('displayed text'), ReplayBytes: original.ReplayBytes }, row('later'),
+  ]]);
+
+  vm.openReplay();
+  vm.replayAsText.value = true;
+  await vm.doReplay();
+  assert.deepEqual(calls.replay[1], ['topic-a', [row('displayed text'), row('later')]]);
+  vm.openReplay();
+  assert.equal(vm.replayAsText.value, false);
+
+  vm.downloadAllDataJson();
+  const [json, filename] = calls.downloads[0];
+  assert.equal(filename, 'messages.json');
+  assert.deepEqual(JSON.parse(json).map(r => r.Value), ['later', 'displayed text']);
+  assert.ok(JSON.parse(json).every(r => !Object.hasOwn(r, 'ReplayBytes')));
+});
+
+test('invalid regex hides cached messages and blocks CSV, JSON and new replay until corrected', async t => {
+  const byKey = { ...row('match by key'), Key: '[key' };
+  const { vm, calls, events } = await mount(t, {
+    consume: () => Promise.resolve(results(row('[value'), row('unmatched'), byKey)),
+  });
+  await vm.consume();
+  const values = () => vm.filter_messages.value.map(r => r.Value);
+  vm.searchText.value = '[';
+  assert.deepEqual(values(), ['match by key', '[value']);
+
+  vm.filterRegex.value = true;
+  vm.openReplay();
+  vm.downloadAllDataJson();
+  await vm.downloadAllDataCsv();
+  assert.equal(vm.invalidRegex.value, true);
+  assert.deepEqual(values(), []);
+  assert.deepEqual(calls.downloads, []);
+  assert.equal(vm.showReplay.value, false);
+  assert.deepEqual(vm.replayRows.value, []);
+
+  await vm.startStream();
+  events.emit('consumer-msg', { id: calls.start[0][0], rows: [row('[live'), row('other live')] });
+  assert.deepEqual(values(), []);
+
+  vm.searchText.value = '^\\[';
+  const matching = ['[live', 'match by key', '[value'];
+  assert.equal(vm.invalidRegex.value, false);
+  assert.deepEqual(values(), matching);
+  await vm.downloadAllDataCsv();
+  vm.downloadAllDataJson();
+  const [csv, json] = calls.downloads;
+  assert.deepEqual(csv.slice(0, 2), [matching.join('\n'), 'messages.csv']);
+  assert.equal(json[1], 'messages.json');
+  assert.deepEqual(JSON.parse(json[0]).map(r => r.Value), matching);
+
+  vm.searchText.value = '[';
+  assert.equal(vm.invalidRegex.value, true);
+  vm.filterRegex.value = false;
+  assert.equal(vm.invalidRegex.value, false);
+  assert.deepEqual(values(), matching);
+
+  vm.filterRegex.value = true;
+  vm.searchText.value = '';
+  assert.equal(vm.invalidRegex.value, false);
+  assert.deepEqual(values(), ['other live', '[live', 'match by key', 'unmatched', '[value']);
+});
+
+test('an invalid filter blocks an open replay confirmation without changing its byte-preserving snapshot', async t => {
+  const first = { ...row('keep one'), Key: '', ReplayBytes: { Key: null, Value: 'AP8=' } };
+  const second = row('keep two');
+  const { vm, calls, events } = await mount(t, {
+    consume: () => Promise.resolve(results(first, row('other'), second)),
+  });
+  vm.filterRegex.value = true;
+  vm.searchText.value = '^keep';
+  await vm.consume();
+  vm.openReplay();
+  assert.equal(vm.showReplay.value, true);
+  const snapshot = vm.replayRows.value;
+
+  vm.searchText.value = '(';
+  await vm.doReplay();
+  assert.deepEqual(calls.replay, []);
+  assert.equal(vm.showReplay.value, true);
+
+  await vm.startStream();
+  events.emit('consumer-msg', { id: calls.start[0][0], rows: [row('keep live')] });
+  vm.searchText.value = '^other$';
+  assert.deepEqual(vm.filter_messages.value.map(r => r.Value), ['other']);
+  assert.equal(vm.replayRows.value, snapshot);
+  await vm.doReplay();
+  assert.deepEqual(calls.replay, [['topic-a', [first, second]]]);
+});
+
+test('an in-flight cluster switch blocks opening and submitting a replay from the previous cluster', async t => {
+  const { vm, calls, selectNode, switching } = await mount(t);
+  await vm.consume();
+  vm.openReplay();
+  assert.equal(vm.showReplay.value, true);
+  switching.value = true;
+  await vm.doReplay();
+  assert.deepEqual(calls.replay, []);
+
+  vm.showReplay.value = false;
+  await flush();
+  vm.openReplay();
+  assert.equal(vm.showReplay.value, false);
+
+  selectNode('B');
+  await flush();
+  switching.value = false;
+  await vm.doReplay();
+  assert.deepEqual(calls.replay, []);
+  await vm.consume();
+  vm.openReplay();
+  await vm.doReplay();
+  assert.deepEqual(calls.replay, [['topic-b', [row('B')]]]);
+});
+
+test('stream batches reuse a regex and only test new rows, including when old rows are evicted', async t => {
+  const compiled = [];
+  const tested = [];
+  const { vm, calls, events } = await mount(t, {
+    consume: () => Promise.resolve(results(row('keep one'), row('keep two'))),
+    RegExp: function (pattern) {
+      compiled.push(pattern);
+      const regex = new RegExp(pattern);
+      return { test(value) { tested.push(value); return regex.test(value); } };
+    },
+  });
+  vm.maxStreamMessages.value = 2;
+  vm.filterRegex.value = true;
+  vm.searchText.value = '^keep';
+  await vm.consume();
+  assert.deepEqual(vm.filter_messages.value.map(r => r.Value), ['keep two', 'keep one']);
+
+  await vm.startStream();
+  events.emit('consumer-msg', { id: calls.start[0][0], rows: [row('unrelated')] });
+  assert.deepEqual(vm.filter_messages.value.map(r => r.Value), ['keep two']);
+  vm.downloadAllDataJson();
+  vm.openReplay();
+  assert.deepEqual(compiled, ['^keep']);
+  assert.deepEqual(tested, ['keep one', 'keep two', 'unrelated', 'key']);
 });

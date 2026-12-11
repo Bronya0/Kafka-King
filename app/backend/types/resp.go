@@ -72,6 +72,7 @@ type Connect struct {
 	SshUser             string `json:"ssh_user"`     // SSH 用户名
 	SshPassword         string `json:"ssh_password"` // SSH 密码
 	SshKeyFile          string `json:"ssh_key_file"` // SSH 私钥文件
+	SshHostFingerprint  string `json:"ssh_host_fingerprint" yaml:",omitempty"`
 }
 type H map[string]any
 

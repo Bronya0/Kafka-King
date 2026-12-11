@@ -84,6 +84,10 @@ func TestFakeReplayRejectsMalformedBatchBeforeProducing(t *testing.T) {
 		map[string]any{"Key": "key"},
 		map[string]any{"Key": 42, "Value": "value"},
 		map[string]any{"Key": "key", "Value": "value", "Headers": `{"bad":`},
+		map[string]any{"Key": "key", "Value": "value", replayBytesField: nil},
+		map[string]any{"Key": "key", "Value": "value", replayBytesField: map[string]any{"Value": "invalid!"}},
+		map[string]any{"Key": "key", "Value": "value", replayBytesField: map[string]any{"Key": 42}},
+		map[string]any{"Key": "key", "Value": "value", replayBytesField: map[string]any{"Other": nil}},
 	} {
 		res := s.ReproduceMessages("replay-target", []any{map[string]any{"Key": "valid", "Value": "valid"}, badRow})
 		if res.Err == "" {

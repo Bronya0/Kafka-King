@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -31,23 +32,52 @@ func TestSetConnectTLSOverSSH(t *testing.T) {
 	t.Cleanup(cluster.Close)
 
 	brokerAddr := cluster.ListenAddrs()[0]
-	sshPort, forwarded := startTransportTestSSH(t, brokerAddr)
-	res := NewKafkaService().SetConnect("tls-over-ssh", map[string]any{
-		"bootstrap_servers": brokerAddr,
-		"tls":               "enable",
-		"tls_ca_file":       caFile,
-		"skipTLSVerify":     "false",
-		"use_ssh":           "enable",
-		"ssh_host":          "127.0.0.1",
-		"ssh_port":          float64(sshPort),
-		"ssh_user":          "test",
-		"ssh_password":      "test",
-	}, true)
-	if res.Err != "" {
-		t.Fatalf("SetConnect with verified TLS over SSH: %s", res.Err)
-	}
-	if !forwarded.Load() {
-		t.Fatal("SetConnect succeeded without forwarding through SSH")
+	for _, tc := range []struct {
+		name, wantError string
+	}{
+		{"pinned", ""},
+		{"legacy without a pin", ""},
+		{"mismatched pin", "fingerprint mismatch"},
+		{"malformed pin", "invalid SSH host fingerprint"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := startTransportTestSSH(t, brokerAddr)
+			conn := map[string]any{
+				"bootstrap_servers": brokerAddr,
+				"tls":               "enable",
+				"tls_ca_file":       caFile,
+				"skipTLSVerify":     "false",
+				"use_ssh":           "enable",
+				"ssh_host":          "127.0.0.1",
+				"ssh_port":          float64(server.port),
+				"ssh_user":          "test",
+				"ssh_password":      "test",
+			}
+			switch tc.name {
+			case "pinned":
+				conn["ssh_host_fingerprint"] = server.fingerprint
+			case "mismatched pin":
+				conn["ssh_host_fingerprint"] = ssh.FingerprintSHA256(newSSHHostKeyForPinTest(t))
+			case "malformed pin":
+				conn["ssh_host_fingerprint"] = "SHA256:invalid"
+			}
+			res := NewKafkaService().SetConnect("tls-over-ssh", conn, true)
+			if tc.wantError != "" {
+				if !strings.Contains(res.Err, tc.wantError) {
+					t.Fatalf("SetConnect error = %q, want %q", res.Err, tc.wantError)
+				}
+				if server.authenticated.Load() || server.forwarded.Load() {
+					t.Fatal("SSH client authenticated or opened a forward despite the rejected pin")
+				}
+				return
+			}
+			if res.Err != "" {
+				t.Fatalf("SetConnect with verified TLS over SSH: %s", res.Err)
+			}
+			if !server.authenticated.Load() || !server.forwarded.Load() {
+				t.Fatal("SetConnect succeeded without authenticating and forwarding through SSH")
+			}
+		})
 	}
 }
 
@@ -81,7 +111,13 @@ func transportTestTLS(t *testing.T) (*tls.Config, string) {
 	return &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}, caFile
 }
 
-func startTransportTestSSH(t *testing.T, brokerAddr string) (int, *atomic.Bool) {
+type transportTestSSH struct {
+	port                     int
+	fingerprint              string
+	authenticated, forwarded atomic.Bool
+}
+
+func startTransportTestSSH(t *testing.T, brokerAddr string) *transportTestSSH {
 	t.Helper()
 	_, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -91,15 +127,21 @@ func startTransportTestSSH(t *testing.T, brokerAddr string) (int, *atomic.Bool) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	config := &ssh.ServerConfig{NoClientAuth: true} // Local fixture, not a general SSH server.
+	fixture := &transportTestSSH{fingerprint: ssh.FingerprintSHA256(signer.PublicKey())}
+	config := &ssh.ServerConfig{
+		PasswordCallback: func(_ ssh.ConnMetadata, _ []byte) (*ssh.Permissions, error) {
+			fixture.authenticated.Store(true)
+			return nil, nil // Loopback-only test fixture.
+		},
+	}
 	config.AddHostKey(signer)
 
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen for test SSH client: %v", err)
 	}
+	fixture.port = listener.Addr().(*net.TCPAddr).Port
 	ctx := t.Context()
-	var forwarded atomic.Bool
 	done := make(chan struct{})
 	t.Cleanup(func() {
 		_ = listener.Close()
@@ -127,11 +169,11 @@ func startTransportTestSSH(t *testing.T, brokerAddr string) (int, *atomic.Bool) 
 
 		var forwards sync.WaitGroup
 		for ch := range channels {
-			forwards.Go(func() { forwardTransportTestChannel(ch, brokerAddr, deadline, &forwarded) })
+			forwards.Go(func() { forwardTransportTestChannel(ch, brokerAddr, deadline, &fixture.forwarded) })
 		}
 		forwards.Wait()
 	}()
-	return listener.Addr().(*net.TCPAddr).Port, &forwarded
+	return fixture
 }
 
 func forwardTransportTestChannel(open ssh.NewChannel, brokerAddr string, deadline time.Time, forwarded *atomic.Bool) {

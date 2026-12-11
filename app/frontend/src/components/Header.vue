@@ -48,7 +48,7 @@
             <n-button quaternary :focusable="false" :loading="update_loading" @click="checkForUpdates"
                       :render-icon="renderIcon(SystemUpdateAltSharp)"/>
           </template>
-          <span> Check Version：{{ version.tag_name }} {{ check_msg }}</span>
+          <span> Check Version：{{ currentVersion }} {{ check_msg }}</span>
         </n-tooltip>
         <n-button quaternary :focusable="false" @click="minimizeWindow" :render-icon="renderIcon(RemoveOutlined)"/>
         <n-button quaternary :focusable="false" @click="resizeWindow" :render-icon="renderIcon(MaxMinIcon)"/>
@@ -76,6 +76,7 @@ import logo from '../assets/images/appicon.png'
 import {computed, h, onMounted, onUnmounted, ref, shallowRef} from "vue";
 import {BrowserOpenURL, Quit, WindowMaximise, WindowMinimise, WindowUnmaximise} from "../../wailsjs/runtime";
 import {CheckUpdate} from '../../wailsjs/go/system/Update'
+import {isNewerStableRelease} from '../utils/releaseVersion.mjs'
 import {openUrl, renderIcon} from "../utils/common";
 import {GetAppName, GetVersion} from "../../wailsjs/go/config/AppConfig";
 import emitter from "../utils/eventBus";
@@ -88,7 +89,7 @@ const {t} = useI18n()
 // const MoonOrSunnyOutline = shallowRef(WbSunnyOutlined)
 const isMaximized = ref(false);
 const check_msg = ref("");
-const app_name = ref("");
+const app_name = ref("Kafka-King");
 const title_tag = ref("success");
 const MaxMinIcon = shallowRef(CropSquareFilled)
 const update_url = "https://github.com/Bronya0/Kafka-King/releases"
@@ -96,72 +97,92 @@ const update_loading = ref(false)
 // let theme = lightTheme
 const qq_url = "https://qm.qq.com/cgi-bin/qm/qr?k=pDqlVFyLMYEEw8DPJlRSBN27lF8qHV2v&jump_from=webapi&authKey=Wle/K0ARM1YQWlpn6vvfiZuMedy2tT9BI73mUvXVvCuktvi0fNfmNR19Jhyrf2Nz"
 
-let version = ref({
-  tag_name: "",
-  body: "",
-})
+const currentVersion = ref("")
 
 const currentNodeName = ref(null)
 const subtitle = computed(() => currentNodeName.value
     ? `${t('header.c_node')}：【${currentNodeName.value}】`
-    : `${t('header.desc')} ${version.value.tag_name}`)
+    : `${t('header.desc')} ${currentVersion.value}`)
 
 const notification = useNotification()
+let updateNotice
+let unmounted = false
+
+const loadAppName = async () => {
+  try {
+    const name = await GetAppName()
+    if (!unmounted) app_name.value = name
+  } catch {
+    // Keep the default title if the binding is unavailable.
+  }
+}
+
+const clearUpdateNotice = () => {
+  updateNotice?.destroy()
+  updateNotice = undefined
+}
 
 onMounted(async () => {
   emitter.on('selectNode', selectNode)
-  // emitter.on('changeTitleType', changeTitleType)
-
-  app_name.value = await GetAppName()
-
-  version.value.tag_name = await GetVersion()
-  await checkForUpdates()
+  await Promise.all([loadAppName(), checkForUpdates()])
 })
 
-onUnmounted(() => emitter.off('selectNode', selectNode))
+onUnmounted(() => {
+  unmounted = true
+  emitter.off('selectNode', selectNode)
+  clearUpdateNotice()
+})
 
 const selectNode = (node) => {
   currentNodeName.value = node.name
 }
 
 const checkForUpdates = async () => {
+  if (unmounted || update_loading.value) return
   update_loading.value = true
+  check_msg.value = ""
   try {
-    const v = await GetVersion()
+    clearUpdateNotice()
+
+    const version = await GetVersion()
+    if (unmounted) return
+    const installed = typeof version === 'string' ? version.trim() : ""
+    currentVersion.value = installed
+    // Development builds have no release version to compare against.
+    if (!installed) return
+
     const resp = await CheckUpdate()
-    if (!resp) {
-      check_msg.value = `${t('header.netErr')}`
-    } else if (resp.tag_name !== v) {
-      check_msg.value = `${t('header.newVersion')}: ` + resp.name
-      version.value.body = resp.body
-      const n = notification.success({
-        title: check_msg.value,
-        content: resp.body,
-        action: () =>
-              h(NFlex, {justify: "flex-end" }, () => [
-                h(
-                    NButton,
-                    {
-                      type: 'primary',
-                      secondary: true,
-                      onClick: () => BrowserOpenURL(update_url),
-                    },
-                    () => t('header.down'),
-                ),
-                h(
-                    NButton,
-                    {
-                      secondary: true,
-                      onClick: () => {
-                        n.destroy()
-                      },
-                    },
-                    () => t('common.cancel'),
-                ),
-            ]),
-        onPositiveClick: () => BrowserOpenURL(update_url),
-      })
+    if (unmounted) return
+    const tag = typeof resp?.tag_name === 'string' ? resp.tag_name.trim() : ""
+    if (!tag) {
+      check_msg.value = t('header.netErr')
+      return
     }
+    if (tag === installed || !isNewerStableRelease(installed, tag)) return
+
+    const name = typeof resp.name === 'string' ? resp.name.trim() : ""
+    check_msg.value = `${t('header.newVersion')}: ${name || tag}`
+    const n = notification.success({
+      title: check_msg.value,
+      content: resp.body,
+      onAfterLeave: () => {
+        if (updateNotice === n) updateNotice = undefined
+      },
+      action: () => h(NFlex, {justify: "flex-end"}, () => [
+        h(NButton, {
+          type: 'primary',
+          secondary: true,
+          onClick: () => BrowserOpenURL(update_url),
+        }, () => t('header.down')),
+        h(NButton, {
+          secondary: true,
+          onClick: () => n.destroy(),
+        }, () => t('common.cancel')),
+      ]),
+    })
+    updateNotice = n
+  } catch {
+    if (!unmounted) check_msg.value = t('header.netErr')
   } finally {
     update_loading.value = false
   }

@@ -287,32 +287,35 @@ func (k *Service) streamLoop(inst *StreamInstance, streamCtx context.Context, nu
 
 // buildMessageRow 将 kgo.Record 转成给前端的 map，含解压与解码逻辑。
 func (k *Service) buildMessageRow(v *kgo.Record, decompress string, decode string) (map[string]any, error) {
-	var data []byte
-	var err error
-	switch decompress {
-	case "gzip":
-		data, err = compress.GzipDecompress(v.Value)
-	case "lz4":
-		data, err = compress.Lz4Decompress(v.Value)
-	case "zstd":
-		data, err = compress.ZstdDecompress(v.Value)
-	case "snappy":
-		data, err = compress.SnappyDecompress(v.Value)
-	default:
-		data = v.Value
-	}
-	if err != nil {
-		return nil, fmt.Errorf("decompress failed: %w", err)
+	var valueStr string
+	if v.Value != nil { // A tombstone has no payload to decompress or decode.
+		var data []byte
+		var err error
+		switch decompress {
+		case "gzip":
+			data, err = compress.GzipDecompress(v.Value)
+		case "lz4":
+			data, err = compress.Lz4Decompress(v.Value)
+		case "zstd":
+			data, err = compress.ZstdDecompress(v.Value)
+		case "snappy":
+			data, err = compress.SnappyDecompress(v.Value)
+		default:
+			data = v.Value
+		}
+		if err != nil {
+			return nil, fmt.Errorf("decompress failed: %w", err)
+		}
+		valueStr, err = k.decodeValue(data, decode)
+		if err != nil {
+			return nil, err
+		}
 	}
 
-	valueStr, err := k.decodeValue(data, decode)
-	if err != nil {
-		return nil, err
-	}
-
-	return map[string]any{
+	keyStr := string(v.Key)
+	row := map[string]any{
 		"Offset":        v.Offset,
-		"Key":           string(v.Key),
+		"Key":           keyStr,
 		"Value":         valueStr,
 		"Timestamp":     v.Timestamp.Format(time.DateTime),
 		"Partition":     v.Partition,
@@ -321,7 +324,9 @@ func (k *Service) buildMessageRow(v *kgo.Record, decompress string, decode strin
 		"LeaderEpoch":   v.LeaderEpoch,
 		"ProducerEpoch": v.ProducerEpoch,
 		"ProducerID":    v.ProducerID,
-	}, nil
+	}
+	addReplayBytes(row, v, keyStr, valueStr)
+	return row, nil
 }
 
 // CloseAllStreams 停止全部流（自行加锁）。

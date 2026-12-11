@@ -4,14 +4,38 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"errors"
 	"fmt"
-	"github.com/klauspost/compress/snappy"
-	"github.com/klauspost/compress/zstd"
-	"github.com/pierrec/lz4/v4"
 	"io"
 	"os"
 	"path/filepath"
+
+	"github.com/klauspost/compress/snappy"
+	"github.com/klauspost/compress/zstd"
+	"github.com/pierrec/lz4/v4"
 )
+
+// Limit manual decompression of each Kafka message value, not Kafka batch compression.
+const maxDecompressedMessageSize = 64 << 20
+
+var errDecompressedSizeLimit = errors.New("decompressed message exceeds size limit")
+
+func decompressedSizeError(limit int) error {
+	return fmt.Errorf("%w (%d bytes)", errDecompressedSizeLimit, limit)
+}
+
+func readDecompressed(r io.Reader, limit int) ([]byte, error) {
+	// Reading one byte past the limit distinguishes an exact fit (including
+	// validation of the trailer) from a truncated, oversized result.
+	data, err := io.ReadAll(io.LimitReader(r, int64(limit)+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > limit {
+		return nil, decompressedSizeError(limit)
+	}
+	return data, nil
+}
 
 // Tar 函数：创建 tar 归档
 func Tar(sourceDir string, destFile string) error {
@@ -121,17 +145,20 @@ func Gzip(data []byte) ([]byte, error) {
 
 // GzipDecompress 函数：解压缩数据
 func GzipDecompress(compressedData []byte) ([]byte, error) {
-	buf := bytes.NewReader(compressedData) // 从压缩数据创建 reader
-	gzipReader, err := gzip.NewReader(buf) // 创建 gzip reader，从 buffer 读取压缩数据
+	return gzipDecompress(compressedData, maxDecompressedMessageSize)
+}
+
+func gzipDecompress(compressedData []byte, limit int) ([]byte, error) {
+	reader, err := gzip.NewReader(bytes.NewReader(compressedData))
 	if err != nil {
-		return nil, fmt.Errorf("gzipDecompress: gzip reader creation error: %w", err)
+		return nil, fmt.Errorf("gzip reader: %w", err)
 	}
-	defer gzipReader.Close()                        // 确保 reader 在使用后关闭
-	decompressedData, err := io.ReadAll(gzipReader) // 读取所有解压缩后的数据
+	defer reader.Close()
+	data, err := readDecompressed(reader, limit)
 	if err != nil {
-		return nil, fmt.Errorf("gzipDecompress: gzip read error: %w", err)
+		return nil, fmt.Errorf("gzip read: %w", err)
 	}
-	return decompressedData, nil // 返回解压缩后的数据
+	return data, nil
 }
 
 // Zstd 函数：使用 zstd 压缩数据
@@ -155,17 +182,25 @@ func Zstd(data []byte) ([]byte, error) {
 
 // ZstdDecompress 函数：使用 zstd 解压缩数据
 func ZstdDecompress(compressedData []byte) ([]byte, error) {
-	buf := bytes.NewReader(compressedData) // 从压缩数据创建 reader
-	zstdReader, err := zstd.NewReader(buf) // 创建 zstd reader，从 buffer 读取压缩数据
+	return zstdDecompress(compressedData, maxDecompressedMessageSize)
+}
+
+func zstdDecompress(compressedData []byte, limit int) ([]byte, error) {
+	// A streaming output limit alone does not limit the decoder's window.
+	reader, err := zstd.NewReader(bytes.NewReader(compressedData),
+		zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(maxDecompressedMessageSize))
 	if err != nil {
-		return nil, fmt.Errorf("zstd reader 创建失败: %w", err)
+		return nil, fmt.Errorf("zstd reader: %w", err)
 	}
-	defer zstdReader.Close()                        // 确保 reader 关闭
-	decompressedData, err := io.ReadAll(zstdReader) // 读取所有解压缩后的数据
+	defer reader.Close()
+	data, err := readDecompressed(reader, limit)
 	if err != nil {
-		return nil, fmt.Errorf("zstd 读取错误: %w", err)
+		if errors.Is(err, zstd.ErrWindowSizeExceeded) || errors.Is(err, zstd.ErrDecoderSizeExceeded) {
+			return nil, fmt.Errorf("zstd decoder window limit (%d bytes): %w", maxDecompressedMessageSize, err)
+		}
+		return nil, fmt.Errorf("zstd read: %w", err)
 	}
-	return decompressedData, nil // 返回解压缩后的数据
+	return data, nil
 }
 
 // Lz4 函数：使用 lz4 压缩数据
@@ -186,13 +221,15 @@ func Lz4(data []byte) ([]byte, error) {
 
 // Lz4Decompress 函数：使用 lz4 解压缩数据
 func Lz4Decompress(compressedData []byte) ([]byte, error) {
-	buf := bytes.NewReader(compressedData)         // 从压缩数据创建 reader
-	lz4Reader := lz4.NewReader(buf)                // 创建 lz4 reader，从 buffer 读取压缩数据
-	decompressedData, err := io.ReadAll(lz4Reader) // 读取所有解压缩后的数据
+	return lz4Decompress(compressedData, maxDecompressedMessageSize)
+}
+
+func lz4Decompress(compressedData []byte, limit int) ([]byte, error) {
+	data, err := readDecompressed(lz4.NewReader(bytes.NewReader(compressedData)), limit)
 	if err != nil {
-		return nil, fmt.Errorf("lz4 读取错误: %w", err)
+		return nil, fmt.Errorf("lz4 read: %w", err)
 	}
-	return decompressedData, nil // 返回解压缩后的数据
+	return data, nil
 }
 
 // Snappy 函数：使用 snappy 压缩数据
@@ -203,9 +240,21 @@ func Snappy(data []byte) ([]byte, error) {
 
 // SnappyDecompress 函数：使用 snappy 解压缩数据
 func SnappyDecompress(compressedData []byte) ([]byte, error) {
-	decompressedData, err := snappy.Decode(nil, compressedData) // 使用 snappy.Decode 解压缩，无需 Reader
+	return snappyDecompress(compressedData, maxDecompressedMessageSize)
+}
+
+func snappyDecompress(compressedData []byte, limit int) ([]byte, error) {
+	// Snappy block decoding allocates the advertised size up front.
+	size, err := snappy.DecodedLen(compressedData)
 	if err != nil {
-		return nil, fmt.Errorf("snappy 解压缩失败: %w", err)
+		return nil, fmt.Errorf("snappy length: %w", err)
 	}
-	return decompressedData, nil
+	if size > limit {
+		return nil, fmt.Errorf("snappy: %w", decompressedSizeError(limit))
+	}
+	data, err := snappy.Decode(nil, compressedData)
+	if err != nil {
+		return nil, fmt.Errorf("snappy decode: %w", err)
+	}
+	return data, nil
 }

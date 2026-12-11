@@ -167,6 +167,14 @@
             <n-form-item :label="t('conn.ssh_port')" path="ssh_port" >
               <n-input-number v-model:value="currentNode.ssh_port" :default-value="22" :min="1" :max="65535" />
             </n-form-item>
+            <n-form-item :label="t('conn.ssh_host_fingerprint')" path="ssh_host_fingerprint"
+                :validation-status="sshHostFingerprintMissing ? 'warning' : undefined">
+              <n-input v-model:value="currentNode.ssh_host_fingerprint" placeholder="SHA256:…" />
+              <template #feedback>
+                {{ t('conn.ssh_host_fingerprint_help') }}
+                <span v-if="sshHostFingerprintMissing"> {{ t('conn.ssh_host_fingerprint_warning') }}</span>
+              </template>
+            </n-form-item>
             <n-form-item :label="t('conn.ssh_user')" path="ssh_user">
               <n-input v-model:value="currentNode.ssh_user" placeholder="SSH Username" />
             </n-form-item>
@@ -331,7 +339,7 @@ const filteredNodes = computed(() => {
 })
 
 const showEditDrawer = ref(false)
-const currentNode = ref({
+const newConnectionDraft = () => ({
   id: 0,
   name: '',
   bootstrap_servers: '',
@@ -354,10 +362,13 @@ const currentNode = ref({
   use_ssh: 'disable', // 新增 SSH 开关
   ssh_host: '',       // SSH 主机
   ssh_port: 22,       // SSH 端口
+  ssh_host_fingerprint: '',
   ssh_user: '',       // SSH 用户名
   ssh_password: '',   // SSH 密码
   ssh_key_file: '',   // SSH 私钥文件
 })
+const currentNode = ref(newConnectionDraft())
+const sshHostFingerprintMissing = computed(() => !currentNode.value.ssh_host_fingerprint?.trim())
 const isEditing = ref(false)
 const spin_loading = ref(false)
 const test_connect_loading = ref(false)
@@ -483,33 +494,7 @@ function editNode(node) {
 
 // 新增
 const addNewNode = async () => {
-  currentNode.value = {
-    id: 0,
-    name: '',
-    bootstrap_servers: '',
-    tls: 'disable',
-    skipTLSVerify: 'true',
-    tls_cert_file: '',
-    tls_key_file: '',
-    tls_ca_file: '',
-    sasl: 'disable',
-    sasl_mechanism: 'PLAIN',
-    sasl_user: '',
-    sasl_pwd: '',
-    sasl_session_token: '',
-    use_kerberos: 'disable',
-    kerberos_user_keytab: '',
-    kerberos_krb5_conf: '',
-    Kerberos_user: '',
-    Kerberos_realm: '',
-    kerberos_service_name: '',
-    use_ssh: 'disable',
-    ssh_host: '',
-    ssh_port: 22,
-    ssh_user: '',
-    ssh_password: '',
-    ssh_key_file: '',
-  };
+  currentNode.value = newConnectionDraft()
   isEditing.value = false
   showEditDrawer.value = true
 }

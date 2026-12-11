@@ -34,7 +34,7 @@
         {{ t('inspection.deleteScheme') }}
       </n-button>
       <!-- 新增告警配置按钮 -->
-      <n-button @click="showAlertConfig = true" type="info" secondary style="margin-left: 10px;">
+      <n-button @click="openAlertConfig" type="info" secondary style="margin-left: 10px;">
         {{ t('inspection.alertConfig') }}
       </n-button>
     </n-flex>
@@ -58,22 +58,22 @@
     <n-modal v-model:show="showAlertConfig" preset="dialog" :title="t('inspection.alertConfig')" style="width: 600px">
       <n-form label-placement="left" label-width="120px">
         <n-form-item :label="t('inspection.enableAlert')">
-          <n-switch v-model:value="alertConfig.enabled" />
+          <n-switch v-model:value="alertDraft.enabled" />
         </n-form-item>
         <n-form-item :label="t('inspection.webhookUrl')">
-          <n-input v-model:value="alertConfig.webhook_url" :placeholder="t('inspection.webhookUrlPlaceholder')" />
+          <n-input v-model:value="alertDraft.webhook_url" :placeholder="t('inspection.webhookUrlPlaceholder')" />
         </n-form-item>
         <n-form-item :label="t('inspection.customHeader')">
-          <n-input v-model:value="alertConfig.custom_header" :placeholder="t('inspection.customHeaderPlaceholder')" />
+          <n-input v-model:value="alertDraft.custom_header" :placeholder="t('inspection.customHeaderPlaceholder')" />
         </n-form-item>
         <n-form-item :label="t('inspection.threshold')">
-          <n-input-number v-model:value="alertConfig.threshold" :min="1"
+          <n-input-number v-model:value="alertDraft.threshold" :min="1"
             :placeholder="t('inspection.thresholdPlaceholder')" />
         </n-form-item>
         <n-form-item :label="t('inspection.messageTemplate')">
           <n-flex vertical>
             {{ t('inspection.messageTemplatePlaceholder') }}
-            <n-input v-model:value="alertConfig.message_template" type="textarea" rows="8" placeholder='{
+            <n-input v-model:value="alertDraft.message_template" type="textarea" rows="8" placeholder='{
   "msgtype": "text",
   "text": {
     "content": "kafka积压告警\ntopics: [topics]\ngroup:[group]\nlag:[total_lag]\ntimestamp:[timestamp]"
@@ -82,8 +82,10 @@
           </n-flex>
         </n-form-item>
         <n-form-item>
-          <!-- save -->
-          <n-button type="primary" @click="saveAlertConfig">{{ t('common.save') }}</n-button>
+          <n-flex>
+            <n-button @click="showAlertConfig = false">{{ t('common.cancel') }}</n-button>
+            <n-button type="primary" @click="saveAlertConfig">{{ t('common.save') }}</n-button>
+          </n-flex>
         </n-form-item>
       </n-form>
     </n-modal>
@@ -105,7 +107,7 @@
 </template>
 
 <script setup>
-import { onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
+import { onBeforeUnmount, onMounted, ref, shallowRef } from 'vue';
 import * as echarts from 'echarts/core';
 import { GridComponent, LegendComponent, TitleComponent, ToolboxComponent, TooltipComponent } from 'echarts/components';
 import { LineChart } from 'echarts/charts';
@@ -163,9 +165,10 @@ let activePoll = null;
 let optionsRequestId = 0;
 let unmounted = false;
 
-// 告警配置
+// 巡检只读取已保存的配置，编辑表单使用独立草稿。
+const alertConfigKey = 'kafkaKingAlertConfig';
 const showAlertConfig = ref(false);
-const alertConfig = ref({
+const alertConfig = shallowRef({
   enabled: false,
   webhook_url: '',
   custom_header: '',
@@ -173,22 +176,25 @@ const alertConfig = ref({
   message_template: '',
   check_interval: 5
 });
-let alertConfigVersion = 0;
-watch(alertConfig, () => { alertConfigVersion += 1; }, { deep: true, flush: 'sync' });
+const alertDraft = ref({ ...alertConfig.value });
+const openAlertConfig = () => {
+  alertDraft.value = { ...alertConfig.value };
+  showAlertConfig.value = true;
+};
 
 onMounted(async () => {
   emitter.on('selectNode', selectNode);
   emitter.on('refreshTopic', refreshTopic);
 
-  const loadedConfig = await GetConfig();
-  if (unmounted) return;
-  echarts_theme = loadedConfig.theme === lightTheme.name ? 'light' : 'dark';
-
-  // 加载告警配置
-  const savedAlertConfig = localStorage.getItem('kafkaKingAlertConfig');
+  // 在等待 Wails 调用前加载，避免打开编辑器时复制到默认值。
+  const savedAlertConfig = localStorage.getItem(alertConfigKey);
   if (savedAlertConfig) {
     alertConfig.value = JSON.parse(savedAlertConfig);
   }
+
+  const loadedConfig = await GetConfig();
+  if (unmounted) return;
+  echarts_theme = loadedConfig.theme === lightTheme.name ? 'light' : 'dark';
 
   await getData();
   if (unmounted) return;
@@ -427,7 +433,7 @@ const fetchData = async () => {
     message.warning(t('message.selectTopicGroup'));
     return;
   }
-  const poll = { topics, group, alertConfigVersion };
+  const poll = { topics, group, config: alertConfig.value };
   activePoll = poll;
 
   try {
@@ -439,13 +445,18 @@ const fetchData = async () => {
       const now = new Date();
       const time = now.getTime(); // Use timestamp for precise time difference
 
-      // 计算总积压
+      // 每个主题的积压只计算一次，供图表和告警共用。
+      const { start_map, end_map, commit_map } = res.result;
+      const topicLags = [];
       let totalLag = 0;
 
       topics.forEach(topic => {
-        const endOffset = addOffsets(res.result.end_map[topic]) || 0;
-        const commitOffset = addOffsets(res.result.commit_map[topic]) || 0;
-        const lag = endOffset - commitOffset;
+        const ends = end_map?.[topic];
+        const commits = commit_map?.[topic];
+        const endOffset = addOffsets(ends);
+        const commitOffset = addOffsets(commits);
+        const lag = sumPartitionLag(start_map?.[topic], ends, commits);
+        topicLags.push({ topic_name: topic, lag });
         totalLag += lag;
 
         // Lag
@@ -489,8 +500,8 @@ const fetchData = async () => {
       updateChart();
 
       // 检查是否需要发送告警
-      if (alertConfig.value.enabled && totalLag >= alertConfig.value.threshold) {
-        await checkAndSendAlert(poll, totalLag, res);
+      if (poll.config.enabled && totalLag >= poll.config.threshold) {
+        await checkAndSendAlert(poll, totalLag, topicLags);
       }
     }
   } catch (e) {
@@ -532,53 +543,69 @@ const addOffsets = (item) => {
   return Object.values(item || {}).reduce((sum, { At }) => sum + (At > 0 ? At : 0), 0);
 };
 
+const sumPartitionLag = (starts, ends, commits) => {
+  let total = 0;
+  for (const [id, offset] of Object.entries(ends ?? {})) {
+    const end = offset?.At;
+    const start = starts?.[id]?.At ?? -1;
+    const committed = commits?.[id]?.At ?? -1;
+    // 未提交时从最早可用位移估算；日志保留范围之前的位移不计入积压。
+    const from = Math.max(start, committed);
+    if (from >= 0 && Number.isFinite(end)) total += Math.max(0, end - from);
+  }
+  return total;
+};
+
 // 保存告警配置
 const saveAlertConfig = () => {
-
-  if (alertConfig.value.enabled) {
-    if (!alertConfig.value.webhook_url) {
+  const next = { ...alertDraft.value };
+  if (next.enabled) {
+    if (!next.webhook_url) {
       message.error('告警Webhook URL不能为空', { duration: 5000 });
       return;
     }
-    if (!alertConfig.value.message_template) {
+    if (!next.message_template) {
       message.error('告警消息模板不能为空', { duration: 5000 });
       return;
     }
     // 保存告警配置到localStorage
     // alertConfig.message_template 必须为json
     try {
-      JSON.parse(alertConfig.value.message_template);
+      JSON.parse(next.message_template);
     } catch (e) {
       message.error('告警消息模板必须为json格式', { duration: 5000 });
       return;
     }
   }
 
-  localStorage.setItem('kafkaKingAlertConfig', JSON.stringify(alertConfig.value));
+  try {
+    localStorage.setItem(alertConfigKey, JSON.stringify(next));
+  } catch {
+    message.error(t('message.saveErr'), { duration: 5000 });
+    return;
+  }
+  alertConfig.value = next;
   message.success(t('message.saveSuccess'));
   showAlertConfig.value = false;
 };
 
 // 检查并发送告警
-const checkAndSendAlert = async (poll, totalLag, res) => {
-  const isCurrentAlert = () => activePoll === poll && poll.alertConfigVersion === alertConfigVersion;
+const checkAndSendAlert = async (poll, totalLag, topicLags) => {
+  const config = poll.config;
+  // 保存后只有新采样能使用新配置，不把已开始的采样转发到新地址。
+  const isCurrentAlert = () => activePoll === poll && config === alertConfig.value;
   if (!isCurrentAlert()) return;
 
   try {
     const alertData = {
       consumer_group: poll.group,
       total_lag: totalLag,
-      threshold: alertConfig.value.threshold,
-      topic_lags: poll.topics.map(topic => {
-        const endOffset = addOffsets(res?.result?.end_map?.[topic]) || 0;
-        const commitOffset = addOffsets(res?.result?.commit_map?.[topic]) || 0;
-        return { topic_name: topic, lag: endOffset - commitOffset };
-      }),
+      threshold: config.threshold,
+      topic_lags: topicLags,
       timestamp: new Date().toLocaleString()
     };
     console.log('发送告警数据:', alertData);
-    console.log('告警配置:', alertConfig.value);
-    const result = await CheckAndSendAlert(alertData, alertConfig.value);
+    const result = await CheckAndSendAlert(alertData, config);
     if (!isCurrentAlert()) return;
     console.log('发送告警结果:', result);
     if (result.err) {

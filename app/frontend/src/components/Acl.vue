@@ -2,17 +2,17 @@
   <n-flex vertical>
     <n-flex align="center">
       <h2>{{ t('acl.title') }}</h2>
-      <n-button @click="getAcls" text :render-icon="renderIcon(RefreshOutlined)">{{ t('common.refresh') }}</n-button>
-      <n-text>{{ t('common.count') }}：{{ acls ? acls.length : 0 }}</n-text>
-      <n-button @click="showAddModal = true" :render-icon="renderIcon(AddFilled)">{{ t('acl.add') }}</n-button>
+      <n-button @click="refreshAcls" :disabled="connectionSwitching" text :render-icon="renderIcon(RefreshOutlined)">{{ t('common.refresh') }}</n-button>
+      <n-text>{{ t('common.count') }}：{{ acls.length }}</n-text>
+      <n-button @click="openAdd" :disabled="!canWrite" :render-icon="renderIcon(AddFilled)">{{ t('acl.add') }}</n-button>
     </n-flex>
-    <n-input v-model:value="searchText" clearable placeholder="search" style="max-width: 20%"
-             @keyup.enter="searchData"/>
+    <n-input v-model:value="searchText" clearable placeholder="search" style="max-width: 20%"/>
 
     <n-spin :show="loading" :description="t('common.connecting')">
       <n-data-table
           :columns="refColumns(columns)"
-          :data="filter_datas"
+          :data="filteredAcls"
+          :row-key="rowKey"
           size="small"
           :bordered="false"
           striped
@@ -21,11 +21,10 @@
     </n-spin>
   </n-flex>
 
-  <!-- 添加/编辑 ACL 模态框 -->
-  <n-modal v-model:show="showAddModal" preset="dialog" :title="t('acl.add')">
+  <n-modal :show="Boolean(addDraft)" :onUpdateShow="addDraft?.dismiss" preset="dialog" :title="t('acl.add')">
     <n-form
-        ref="formRef"
         :model="aclForm"
+        :disabled="!canWrite"
         label-placement="top"
         style="text-align: left;"
         require-mark-placement="right-hanging"
@@ -61,35 +60,60 @@
         <n-input v-model:value="aclForm.host" placeholder="host"/>
       </n-form-item>
     </n-form>
-    <n-flex>
-      <n-button @click="showAddModal = false">{{ t('common.cancel') }}</n-button>
-      <n-button type="primary" tertiary @click="addAcl">{{ t('common.enter') }}</n-button>
-    </n-flex>
+    <template #action>
+      <n-button :onClick="addDraft?.dismiss">{{ t('common.cancel') }}</n-button>
+      <n-button type="primary" :disabled="!canWrite" :loading="Boolean(requests.write)" :onClick="addDraft?.submit">
+        {{ t('common.enter') }}
+      </n-button>
+    </template>
+  </n-modal>
+
+  <n-modal :show="Boolean(pendingDelete)" :onUpdateShow="pendingDelete?.dismiss"
+           preset="dialog" type="warning" :title="t('acl.delete')">
+    <p>{{ t('common.deleteOk') }}</p>
+    <ul v-if="pendingDelete" style="overflow-wrap: anywhere;">
+      <li>{{ t('aside.cluster') }}: {{ JSON.stringify(pendingDelete.connection) }}</li>
+      <li v-for="{key, title, label} in aclFields" :key="key">
+        {{ label ? t(label) : title }}: {{ JSON.stringify(pendingDelete.acl[key]) }}
+      </li>
+    </ul>
+    <template #action>
+      <n-button :onClick="pendingDelete?.dismiss">{{ t('common.cancel') }}</n-button>
+      <n-button type="error" :disabled="!canWrite" :onClick="pendingDelete?.confirm">{{ t('common.enter') }}</n-button>
+    </template>
   </n-modal>
 </template>
 
 <script setup>
-import {h, onMounted, ref} from "vue";
-import {NButton, NDataTable, NForm, NFormItem, NInput, NSelect, NSpace, useMessage} from 'naive-ui';
+import {computed, h, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowReactive, shallowRef, watch} from "vue";
+import {NButton, NDataTable, NForm, NFormItem, NInput, NSelect, useMessage} from 'naive-ui';
 import {AddFilled, RefreshOutlined} from '@vicons/material';
 import {CreateAcl, DeleteAcl, GetAcls} from "../../wailsjs/go/service/Service";
 import {useI18n} from "vue-i18n";
 import {refColumns, renderIcon} from "../utils/common";
-import emitter from "../utils/eventBus";
+import emitter, {connectionSwitching, getConnectName} from "../utils/eventBus";
 
 const {t} = useI18n();
-
 const message = useMessage();
 
-const acls = ref([]);
-const loading = ref(false);
-const showAddModal = ref(false);
+const connectionName = ref(getConnectName());
+const requests = shallowReactive({list: null, write: null});
+const loading = computed(() => Boolean(requests.list));
+const canWrite = computed(() => Boolean(connectionName.value) && !connectionSwitching.value && !requests.write);
+const acls = shallowRef([]);
+const listReady = ref(false);
+const searchText = ref(null);
+const addDraft = shallowRef(null);
+const pendingDelete = shallowRef(null);
+let pageActive = true;
 
-const filter_datas = ref([])
-const searchText = ref(null)
+const filteredAcls = computed(() => {
+  const query = searchText.value?.toLowerCase();
+  return query ? acls.value.filter(row => Object.values(row).some(value =>
+      String(value).toLowerCase().includes(query))) : acls.value;
+});
 
-
-const aclForm = ref({
+const emptyAcl = () => ({
   principal: '',
   resourceType: '',
   resourceName: '',
@@ -97,6 +121,7 @@ const aclForm = ref({
   permissionType: '',
   host: '*',
 });
+const aclForm = ref(emptyAcl());
 
 const resourceTypeOptions = [
   {label: 'Topic', value: 'TOPIC'},
@@ -124,28 +149,31 @@ const permissionTypeOptions = [
   {label: 'Deny', value: 'DENY'}
 ];
 
+const aclFields = [
+  {title: 'Principal', key: 'principal', label: 'acl.principal'},
+  {title: 'Host', key: 'host'},
+  {title: 'Resource Type', key: 'resourceType', label: 'acl.resourceType'},
+  {title: 'Resource Name', key: 'resourceName', label: 'acl.resourceName'},
+  {title: 'Operation', key: 'operation', label: 'acl.operation'},
+  {title: 'Pattern Type', key: 'patternType'},
+  {title: 'Permission Type', key: 'permissionType', label: 'acl.permissionType'},
+];
+const rowKey = row => JSON.stringify(aclFields.map(({key}) => row[key]));
+const canDelete = row => canWrite.value && listReady.value && !addDraft.value &&
+    aclFields.every(({key}) => typeof row[key] === 'string');
+const isCurrentRow = row => pageActive && canDelete(row) && filteredAcls.value.includes(row);
+
 const columns = [
-  {title: 'Principal', key: 'principal', width: 100},
-  {title: 'Host', key: 'host', width: 100},
-  {title: 'Resource Type', key: 'resourceType', width: 100},
-  {title: 'Resource Name', key: 'resourceName', width: 100},
-  {title: 'Operation', key: 'operation', width: 100},
-  {title: 'Pattern Type', key: 'patternType', width: 100},
-  {title: 'Permission Type', key: 'permissionType', width: 100},
+  ...aclFields.map(({title, key}) => ({title, key, width: 100})),
   {
     title: t('common.action'),
     key: 'actions',
     width: 100,
-    render: (row) => {
-      return h(NSpace, null, {
-        default: () => [
-          h(NButton, {
-            type: 'error',
-            onClick: () => deleteAcl(row)
-          }, {default: () => t('common.delete')})
-        ]
-      });
-    }
+    render: row => h(NButton, {
+      type: 'error',
+      disabled: !canDelete(row),
+      onClick: () => openDelete(row),
+    }, {default: () => t('common.delete')}),
   }
 ];
 
@@ -154,89 +182,124 @@ const pagination = ref({
   pageSize: 10,
   showSizePicker: true,
   pageSizes: [5, 10, 20, 30, 40],
-  onChange: (page) => {
-    pagination.value.page = page;
-  },
-  onUpdatePageSize: (pageSize) => {
+  onUpdatePage: page => { pagination.value.page = page; },
+  onUpdatePageSize: pageSize => {
     pagination.value.pageSize = pageSize;
     pagination.value.page = 1;
   },
 });
 
-const selectNode = async (node) => {
-  filter_datas.value = []
-  acls.value = []
-  searchText.value = null
-  loading.value = false
-  await getAcls()
-}
+const dismissDelete = () => { pendingDelete.value = null; };
+const closeActions = () => {
+  dismissDelete();
+  addDraft.value = null;
+};
 
-const getAcls = async () => {
-  loading.value = true;
+// Only the current request can apply results or release its loading/write lock.
+// Every selectNode invalidates both tokens, even when the nickname is unchanged.
+const runLatest = async (kind, invoke, apply) => {
+  const token = Symbol(kind);
+  requests[kind] = token;
   try {
-    const res = await GetAcls();
-    console.log(res)
-    if (res.err !== "") {
-      message.error(res.err, {duration: 5000});
-    } else {
-      console.log(res)
-      acls.value = res.results;
-      searchData()
-    }
+    const res = await invoke();
+    if (requests[kind] !== token) return;
+    if (res.err) throw new Error(res.err);
+    apply(res);
   } catch (e) {
-    message.error(e.message, {duration: 5000});
-  }
-  loading.value = false;
-};
-
-const addAcl = async () => {
-  try {
-    const res = await CreateAcl(aclForm.value);
-    if (res.err !== "") {
-      message.error(res.err, {duration: 5000});
-    } else {
-      message.success(t('message.addOk'));
-      showAddModal.value = false;
-      await getAcls();
-    }
-  } catch (e) {
-    message.error(e.message, {duration: 5000});
+    if (requests[kind] === token) message.error(e?.message ?? String(e), {duration: 5000});
+  } finally {
+    if (requests[kind] === token) requests[kind] = null;
   }
 };
 
-const deleteAcl = async (acl) => {
-  try {
-    const res = await DeleteAcl(acl);
-    if (res.err !== "") {
-      message.error(res.err, {duration: 5000});
-    } else {
-      message.success(t('common.deleteFinish'));
-    }
-    await getAcls();
-  } catch (e) {
-    message.error(e.message, {duration: 5000});
-  }
+const getAcls = () => {
+  dismissDelete();
+  // Keep the old list visible during refresh, but don't act on it until a successful read.
+  listReady.value = false;
+  return runLatest('list', GetAcls, res => {
+    acls.value = Array.isArray(res.results) ? res.results : [];
+    const lastPage = Math.max(1, Math.ceil(filteredAcls.value.length / pagination.value.pageSize));
+    pagination.value.page = Math.min(pagination.value.page, lastPage);
+    listReady.value = true;
+  });
 };
 
-const searchData = () => {
-  if (searchText.value) {
-    const query = searchText.value.toLowerCase();
-    filter_datas.value = acls.value.filter(item => {
-      return Object.values(item).some(val =>
-          String(val).toLowerCase().includes(query)
-      );
-    });
-  } else {
-    filter_datas.value = acls.value;
-  }
+const refreshAcls = () => {
+  if (pageActive && !connectionSwitching.value) return getAcls();
 };
 
+const writeAcl = (invoke, successKey, onSuccess) => runLatest('write', invoke, () => {
+  onSuccess?.();
+  message.success(t(successKey));
+  void getAcls();
+});
 
-onMounted(async () => {
-  emitter.on('selectNode', selectNode)
-  await getAcls();
+const openAdd = () => {
+  if (!pageActive || !canWrite.value || addDraft.value) return;
+  dismissDelete();
+  aclForm.value = emptyAcl();
+  const connection = connectionName.value;
+  const draft = {
+    dismiss() {
+      if (addDraft.value === draft) addDraft.value = null;
+    },
+    submit() {
+      if (addDraft.value !== draft || !pageActive || !canWrite.value || getConnectName() !== connection) return;
+      const acl = {...aclForm.value};
+      return writeAcl(() => CreateAcl(acl), 'message.addOk', draft.dismiss);
+    },
+  };
+  addDraft.value = draft;
+};
+
+const openDelete = row => {
+  if (pendingDelete.value || !isCurrentRow(row)) return;
+  const connection = connectionName.value;
+  const acl = Object.freeze(Object.fromEntries(aclFields.map(({key}) => [key, row[key]])));
+  const confirmation = {
+    connection,
+    acl,
+    dismiss() {
+      if (pendingDelete.value === confirmation) dismissDelete();
+    },
+    confirm() {
+      if (pendingDelete.value !== confirmation || getConnectName() !== connection ||
+          !isCurrentRow(row) || rowKey(row) !== rowKey(acl)) return;
+      dismissDelete();
+      return writeAcl(() => DeleteAcl(acl), 'common.deleteFinish');
+    },
+  };
+  pendingDelete.value = confirmation;
+};
+
+const selectNode = () => {
+  requests.list = requests.write = null;
+  closeActions();
+  connectionName.value = getConnectName();
+  acls.value = [];
+  searchText.value = null;
+  pagination.value.page = 1;
+  void getAcls();
+};
+
+watch(searchText, () => {
+  dismissDelete();
+  pagination.value.page = 1;
+}, {flush: 'sync'});
+watch(() => [pagination.value.page, pagination.value.pageSize], dismissDelete, {flush: 'sync'});
+onMounted(() => {
+  emitter.on('selectNode', selectNode);
+  void getAcls();
+});
+onActivated(() => { pageActive = true; });
+onDeactivated(() => {
+  pageActive = false;
+  closeActions();
+});
+onBeforeUnmount(() => {
+  pageActive = false;
+  emitter.off('selectNode', selectNode);
+  closeActions();
+  requests.list = requests.write = null;
 });
 </script>
-
-<style scoped>
-</style>

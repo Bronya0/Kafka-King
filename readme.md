@@ -34,7 +34,7 @@ This project is a kafka GUI client, adapted to various desktop systems (except W
 - [x] View the list of cluster nodes, dynamically configure broker and topic settings.
 - [x] Support for consumer clients to consume messages from specified topics with group, size, and timeout parameters, displaying message details in tabular form.
 - [x] Support for PLAIN, SSL, SASL, Kerberos, sasl_plaintext, etc.
-- [x] Support gzip、lz4、snappy、zstd compress and decompress
+- [x] gzip, LZ4, Snappy and Zstandard compression for message values. Manual decompression is limited to 64 MiB per value; Kafka batch compression is unaffected.
 - [x] Create (supports batch operations) and delete topics, specifying replicas and partitions.
 - [x] Statistics on each topic's total message count, committed offset, and lag for each consumer group.
 - [x] Detailed information about topic partitions (offsets), with support for adding additional partitions.
@@ -50,7 +50,9 @@ This project is a kafka GUI client, adapted to various desktop systems (except W
 - [x] Enhanced node inspection: Broker Controller indicator, LogDirs disk space usage analysis, and client Quotas management.
 - [x] Connection import & export: Export connections to YAML, and import from YAML/JSON with smart deduplication.
 - [x] Extended authentication: Support OAUTHBEARER (static token), AWS MSK IAM, and multi-broker SSH tunneling.
-- [x] Message replay & export: Re-produce selected messages to other topics, and export messages as JSON/CSV.
+- [x] Message replay & export: Replay captured messages to another topic, preserving the original key, value and headers by default. Optionally send the displayed text instead. Export the displayed messages as JSON/CSV.
+
+**SSH host verification:** Set the jump host’s OpenSSH `SHA256:...` host key fingerprint in the connection editor. Obtain it from the administrator or another trusted source. Leaving it blank keeps compatibility with existing connections but does not verify the SSH host.
 
 # Download
 Download from the right side or visit the [release page](https://github.com/Bronya0/Kafka-King/releases). Expand 【Assets】and choose the version suitable for your platform, supporting Windows, macOS, Linux.
@@ -76,6 +78,7 @@ Message viewing interface.
 
 # Participate in development
 Install Go 1.26 or later, Node.js, and npm. The Wails CLI version should match the Wails dependency in `app/go.mod`.
+Wails installs the locked frontend dependencies with `npm ci`. If you change frontend dependencies, run `npm install` from `app/frontend` to update the lockfile.
 ```bash
 cd app
 go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.1

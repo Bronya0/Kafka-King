@@ -20,11 +20,15 @@
     <n-flex align="center">
       <h2>{{ t('consumer.title') }}</h2>
       <p>{{ t('consumer.desc') }}</p>
-      <n-button :render-icon="renderIcon(DriveFileMoveTwotone)" @click="downloadAllDataCsv">{{ t('common.csv') }}
+      <n-button :render-icon="renderIcon(DriveFileMoveTwotone)" :disabled="invalidRegex" @click="downloadAllDataCsv">
+        {{ t('common.csv') }}
       </n-button>
-      <n-button :render-icon="renderIcon(DriveFileMoveTwotone)" @click="downloadAllDataJson">{{ t('common.json') }}
+      <n-button :render-icon="renderIcon(DriveFileMoveTwotone)" :disabled="invalidRegex" @click="downloadAllDataJson">
+        {{ t('common.json') }}
       </n-button>
-      <n-button :render-icon="renderIcon(ReplayOutlined)" @click="openReplay">{{ t('consumer.replay') }}</n-button>
+      <n-button :render-icon="renderIcon(ReplayOutlined)" :disabled="replayBlocked" @click="openReplay">
+        {{ t('consumer.replay') }}
+      </n-button>
     </n-flex>
     <!-- 查询条件区域 -->
     <n-form ref="formRef" :model="select" :rules="{
@@ -78,15 +82,21 @@
         </n-button>
       </n-form-item>
 
-      <n-form-item>
-        <n-input v-model:value="searchText" clearable :placeholder="t('consumer.localSearch')" style="max-width: 150px"
-          @input="searchData" />
+      <n-form-item :validation-status="invalidRegex ? 'error' : undefined" style="width: 150px">
+        <n-input v-model:value="searchText" clearable :placeholder="t('consumer.localSearch')"
+          :input-props="{
+            'aria-invalid': invalidRegex || undefined,
+            'aria-describedby': invalidRegex ? filterErrorId : undefined,
+          }" />
+        <template #feedback>
+          <span v-if="invalidRegex" :id="filterErrorId" role="alert">{{ t('consumer.invalidFilterRegex') }}</span>
+        </template>
       </n-form-item>
 
       <n-form-item>
         <n-tooltip>
           <template #trigger>
-            <n-switch v-model:value="filterRegex" size="small" @update:value="searchData">
+            <n-switch v-model:value="filterRegex" size="small">
               <template #checked>{{ t('consumer.regex') }}</template>
               <template #unchecked>{{ t('consumer.keyword') }}</template>
             </n-switch>
@@ -238,17 +248,19 @@
   <n-modal v-model:show="showReplay" preset="dialog" :title="t('consumer.replay')">
     <n-flex vertical>
       <n-text>{{ t('consumer.replayTip', { count: replayRows.length }) }}</n-text>
-      <n-select v-model:value="replayTarget" :options="topic_data" filterable :placeholder="t('consumer.replayTarget')" />
+      <n-select v-model:value="replayTarget" :options="topic_data" :disabled="replaying" filterable :placeholder="t('consumer.replayTarget')" />
+      <n-checkbox v-model:checked="replayAsText" :disabled="replaying">{{ t('consumer.replayUseDisplayedText') }}</n-checkbox>
+      <n-text v-if="invalidRegex" type="error" role="alert">{{ t('consumer.invalidFilterRegex') }}</n-text>
     </n-flex>
     <template #action>
       <n-button @click="showReplay = false">{{ t('common.cancel') }}</n-button>
-      <n-button type="primary" :loading="replaying" @click="doReplay">{{ t('common.enter') }}</n-button>
+      <n-button type="primary" :loading="replaying" :disabled="replayBlocked" @click="doReplay">{{ t('common.enter') }}</n-button>
     </template>
   </n-modal>
 </template>
 <script setup>
-import { onMounted, onUnmounted, ref, shallowRef, h, nextTick, watch, onActivated } from 'vue'
-import emitter, { getConnectName } from "../utils/eventBus";
+import { onMounted, onUnmounted, ref, shallowRef, triggerRef, computed, useId, h, nextTick, watch, onActivated } from 'vue'
+import emitter, { connectionSwitching, getConnectName } from "../utils/eventBus";
 import { createCsvContent, download_file, refColumns, renderIcon, renderSelect } from "../utils/common";
 import {
   DriveFileMoveTwotone, MessageOutlined, ContentCopyOutlined, ExpandMoreOutlined, ExpandLessOutlined,
@@ -268,12 +280,42 @@ const formRef = ref(null)
 const message = useMessage()
 const topic_data = ref([]);
 const group_data = ref([]);
-let messages = []
+const messageCache = shallowRef([])
 let nextMessageID = 0
 const messageRowKey = row => row.ID
-const filter_messages = shallowRef([])
 const searchText = ref(null)
 const filterRegex = ref(false)
+const filterErrorId = useId()
+
+// An empty query has no matcher; an invalid regex must not act like an empty query.
+const filterMatcher = computed(() => {
+  const query = searchText.value
+  if (!query) return undefined
+  let test
+  if (filterRegex.value) {
+    try {
+      const re = new RegExp(query)
+      test = ({ Value, Key }) => re.test(Value) || re.test(Key)
+    } catch {
+      return null
+    }
+  } else {
+    test = ({ Value, Key }) => (Value || '').includes(query) || (Key || '').includes(query)
+  }
+
+  // Reuse results for immutable rows across stream batches without retaining evicted rows.
+  const matches = new WeakMap()
+  return row => {
+    let match = matches.get(row)
+    if (match === undefined) {
+      match = test(row)
+      matches.set(row, match)
+    }
+    return match
+  }
+})
+const invalidRegex = computed(() => filterMatcher.value === null)
+const replayBlocked = computed(() => invalidRegex.value || connectionSwitching.value)
 
 // 新增状态变量，用于跟踪是否是首次消费
 const isFirstConsume = ref(true)
@@ -307,6 +349,18 @@ const totalReceived = ref(0)
 const streamRate = ref(0)
 const autoScroll = ref(true)
 const maxStreamMessages = ref(10000)
+
+// 流式显示窗口大小：自动滚底时只取最新 N 条，避免全量复制
+const STREAM_WINDOW = 10000
+const filter_messages = computed(() => {
+  const match = filterMatcher.value
+  if (match === null) return []
+  const messages = messageCache.value
+  if (match) return messages.filter(match).reverse()
+  const windowed = messages.length > STREAM_WINDOW && streamRunning.value && autoScroll.value
+  return messages.slice(windowed ? -STREAM_WINDOW : 0).reverse()
+})
+
 let streamMsgTimestamps = []
 let streamDisposers = []
 let streamStateVersion = 0
@@ -320,6 +374,7 @@ let disposed = false
 // 回放
 const showReplay = ref(false)
 const replayTarget = ref(null)
+const replayAsText = ref(false)
 const replayRows = shallowRef([])
 const replaying = ref(false)
 watch(showReplay, show => { if (!show) replayRows.value = [] })
@@ -333,6 +388,10 @@ const estimateMsgSize = (msg) => {
   if (msg.Value) size += msg.Value.length * 2 // UTF-16 实际内存
   if (msg.Key) size += msg.Key.length * 2
   if (msg.Headers) size += msg.Headers.length * 2
+  if (msg.ReplayBytes) {
+    const { Key, Value } = msg.ReplayBytes
+    size += 80 + ((Key?.length ?? 0) + (Value?.length ?? 0)) * 2
+  }
   return size + 400 // 消息对象固定开销
 }
 
@@ -349,7 +408,8 @@ const scheduleRender = () => {
   requestAnimationFrame(() => {
     renderScheduled = false
     if (disposed) return
-    searchData()
+    // Publish in-place stream cache changes once per animation frame.
+    triggerRef(messageCache)
     if (autoScroll.value) {
       nextTick(() => {
         const tableBody = document.querySelector('.n-data-table .n-scrollbar-content')
@@ -435,8 +495,7 @@ const selectNode = (node) => {
   currentConnectName = node?.name || ''
   topic_data.value = []
   group_data.value = [{ label: t('consumer.noGroupOption'), value: '' }]
-  messages = []
-  filter_messages.value = []
+  messageCache.value = []
   totalMessagesSize = 0
   totalReceived.value = 0
   streamMsgCount.value = 0
@@ -618,13 +677,13 @@ const consume = async () => {
     if (result.err !== "") {
       message.error(result.err, { duration: 5000 })
     } else {
-      messages = (result.results || []).map(row => ({ ...row, ID: nextMessageID++ }))
+      const messages = (result.results || []).map(row => ({ ...row, ID: nextMessageID++ }))
       // 手动消费后重新计算缓存大小
       totalMessagesSize = 0
       for (const msg of messages) {
         totalMessagesSize += estimateMsgSize(msg)
       }
-      searchData()
+      messageCache.value = messages
       message.success(t('message.fetchSuccess'))
     }
   } catch (e) {
@@ -644,6 +703,7 @@ function registerStreamEvents() {
   streamDisposers = [EventsOn("consumer-msg", (payload) => {
     if (!isCurrentStream(payload?.id) || !payload.rows?.length) return
     const rows = payload.rows.map(r => ({ ...r, ID: nextMessageID++, Stream: payload.id.slice(0, 6) }))
+    const messages = messageCache.value
     messages.push(...rows)
     totalReceived.value += rows.length
 
@@ -759,18 +819,20 @@ async function stopAllStreams() {
 
 // 回放：冻结对话框中待确认的消息，避免流式消费/筛选让待发送范围变化。
 const openReplay = () => {
+  if (replayBlocked.value || replaying.value) return
   if (filter_messages.value.length === 0) {
     message.warning(t('consumer.replayEmpty'), { duration: 5000 })
     return
   }
-  if (replaying.value) return
-  replayRows.value = filter_messages.value.slice()
+  // The table shows newest first; replay in capture order.
+  replayRows.value = filter_messages.value.slice().reverse()
+  replayAsText.value = false
   replayTarget.value = select.value.selectedTopic
   showReplay.value = true
 }
 
 const doReplay = async () => {
-  if (!showReplay.value || replaying.value || !replayRows.value.length) return
+  if (replayBlocked.value || !showReplay.value || replaying.value || !replayRows.value.length) return
   if (!replayTarget.value) {
     message.error(t('message.selectTopic'), { duration: 5000 })
     return
@@ -778,7 +840,10 @@ const doReplay = async () => {
   const version = connectionVersion
   replaying.value = true
   try {
-    const res = await ReproduceMessages(replayTarget.value, replayRows.value)
+    const keepOriginal = !replayAsText.value
+    const rows = replayRows.value.map(({ Key, Value, Headers, ReplayBytes }) =>
+      keepOriginal && ReplayBytes !== undefined ? { Key, Value, Headers, ReplayBytes } : { Key, Value, Headers })
+    const res = await ReproduceMessages(replayTarget.value, rows)
     if (version !== connectionVersion) return
     if (res.err !== "") {
       message.error(res.err, { duration: 5000 })
@@ -794,6 +859,7 @@ const doReplay = async () => {
 }
 
 const downloadAllDataCsv = async () => {
+  if (invalidRegex.value) return
   const csvContent = createCsvContent(
     filter_messages.value, columns
   )
@@ -801,38 +867,9 @@ const downloadAllDataCsv = async () => {
 }
 
 const downloadAllDataJson = () => {
-  const content = JSON.stringify(filter_messages.value, null, 2)
+  if (invalidRegex.value) return
+  const content = JSON.stringify(filter_messages.value, (key, value) => key === 'ReplayBytes' ? undefined : value, 2)
   download_file(content, 'messages.json', 'application/json;charset=utf-8;')
-}
-
-// 流式显示窗口大小：自动滚底时只取最新 N 条，避免全量复制
-const STREAM_WINDOW = 10000
-
-const searchData = () => {
-  if (searchText.value) {
-    let pred
-    if (filterRegex.value) {
-      try {
-        const re = new RegExp(searchText.value)
-        pred = m => re.test(m.Value) || re.test(m.Key)
-      } catch (_) {
-        pred = () => true // 非法正则时不过滤
-      }
-    } else {
-      const q = searchText.value
-      pred = m => (m.Value || '').includes(q) || (m.Key || '').includes(q)
-    }
-    filter_messages.value = messages.filter(pred).slice().reverse()
-  } else {
-    // 自动滚底时只窗口化最新消息，大幅减少数组复制和 table 渲染
-    if (streamRunning.value && autoScroll.value && messages.length > STREAM_WINDOW) {
-      const windowed = messages.slice(messages.length - STREAM_WINDOW)
-      windowed.reverse()
-      filter_messages.value = windowed
-    } else {
-      filter_messages.value = messages.slice().reverse()
-    }
-  }
 }
 
 </script>

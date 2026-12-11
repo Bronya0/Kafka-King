@@ -89,7 +89,7 @@
 
     </n-flex>
     <n-flex align="center">
-      <n-button tertiary type="primary" @click="produce" :loading="loading" :render-icon="renderIcon(SendTwotone)">
+      <n-button tertiary type="primary" @click="produce" :disabled="connectionSwitching" :loading="loading" :render-icon="renderIcon(SendTwotone)">
         {{ t('producer.sendMessage') }}
       </n-button>
     </n-flex>
@@ -99,7 +99,7 @@
 <script setup>
 
 import {onMounted, onUnmounted, ref, watch, onActivated} from 'vue'
-import emitter, { getConnectName } from "../utils/eventBus";
+import emitter, { connectionSwitching, getConnectName } from "../utils/eventBus";
 import {NButton, useMessage} from "naive-ui";
 import {renderIcon, renderSelect} from "../utils/common";
 import {SendTwotone} from "@vicons/material";
@@ -191,7 +191,7 @@ const removeHeader = (index) => {
 
 // 发送消息
 const produce = async () => {
-  if (loading.value) return
+  if (loading.value || connectionSwitching.value) return
   if (!hasTopic(selectedTopic.value)) {
     message.error(t('message.selectTopic'), {duration:  5000})
     return

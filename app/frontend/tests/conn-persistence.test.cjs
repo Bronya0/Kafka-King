@@ -30,7 +30,7 @@ async function mountConn(bridge = {}) {
     DeleteConnection: async () => ({ err: 'disk write failed' }),
     ...bridge,
   }
-  const view = new Function(...Object.keys(mocks), `${setup}\nreturn { Nodes, editNode, saveNode, deleteNode, selectNode, currentNode, formRef, showEditDrawer };`)(...Object.values(mocks))
+  const view = new Function(...Object.keys(mocks), `${setup}\nreturn { Nodes, addNewNode, editNode, saveNode, deleteNode, selectNode, currentNode, formRef, showEditDrawer, sshHostFingerprintMissing };`)(...Object.values(mocks))
   await mount()
   view.formRef.value = { validate: async callback => { await callback?.() } }
   return { ...view, errors, successes }
@@ -109,4 +109,31 @@ test('cluster switching is serialized and publishes the connection before openin
   await pending
   assert.equal(busy.value, false)
   assert.deepEqual(events, [['connected', 'Existing'], ['selectNode', existing], ['menu_select', 'node']])
+})
+
+test('SSH fingerprint is saved with its connection and never carried into a new draft', async () => {
+  const input = { ...existing, use_ssh: 'enable', ssh_host: 'bastion.test' }
+  const pin = `SHA256:${'A'.repeat(43)}`
+  const saved = []
+  const view = await mountConn({
+    SaveConnection: async (connection, editing) => {
+      saved.push({ connection, editing })
+      return { err: '', result: { connects: [connection] } }
+    },
+  })
+  view.editNode(input)
+  assert.equal(view.sshHostFingerprintMissing.value, true)
+  view.currentNode.value.ssh_host_fingerprint = '  '
+  assert.equal(view.sshHostFingerprintMissing.value, true)
+  view.currentNode.value.ssh_host_fingerprint = pin
+  assert.equal(view.sshHostFingerprintMissing.value, false)
+  await view.saveNode()
+  assert.deepEqual(saved, [{ connection: { ...input, ssh_host_fingerprint: pin }, editing: true }])
+  assert.equal(input.ssh_host_fingerprint, undefined)
+  view.editNode(view.Nodes.value[0])
+  assert.equal(view.currentNode.value.ssh_host_fingerprint, pin)
+  assert.equal(view.sshHostFingerprintMissing.value, false)
+  await view.addNewNode()
+  assert.equal(view.currentNode.value.ssh_host_fingerprint, '')
+  assert.equal(view.sshHostFingerprintMissing.value, true)
 })

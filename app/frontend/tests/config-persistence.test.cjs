@@ -267,6 +267,7 @@ test('producer does not offer stale topics or report old sends after a reconnect
   const successes = []
   const emitter = mitt()
   const view = setupSfc('components/Producer.vue', 'data, selectedTopic, messageContent, produce, getData', {
+    connectionSwitching: ref(false),
     emitter,
     localStorage: { getItem: () => null, setItem() {} },
     useI18n: () => ({ t: key => key }),
@@ -292,4 +293,30 @@ test('producer does not offer stale topics or report old sends after a reconnect
   await pending
   assert.deepEqual(successes, [])
   assert.deepEqual(view.data.value.map(o => o.value), ['fresh'])
+})
+
+test('producer does not start a write while a cluster switch is pending', async t => {
+  const connectionSwitching = ref(false)
+  const sent = []
+  const view = setupSfc('components/Producer.vue', 'selectedTopic, messageContent, produce', {
+    emitter: mitt(),
+    connectionSwitching,
+    localStorage: { getItem: () => null, setItem() {} },
+    useI18n: () => ({ t: key => key }),
+    useMessage: () => ({ error: assert.fail, success() {} }),
+    getConnectName: () => 'A',
+    GetTopics: async () => ({ err: '', results: [{ topic: 'events' }] }),
+    Produce: async (...args) => { sent.push(args); return { err: '' } },
+  })
+  t.after(view.unmount)
+  view.mount()
+  await flush()
+  view.selectedTopic.value = 'events'
+  view.messageContent.value = 'data'
+  connectionSwitching.value = true
+  await view.produce()
+  assert.deepEqual(sent, [])
+  connectionSwitching.value = false
+  await view.produce()
+  assert.deepEqual(sent, [['events', '', 'data', -1, 1, [], '']])
 })

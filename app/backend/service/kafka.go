@@ -213,6 +213,11 @@ func (k *Service) setupSSHTunnel(conn map[string]any) (*sshTunnel, error) {
 		return nil, errors.New("SSH user is required")
 	}
 
+	hostKeyCallback, err := sshHostKeyCallback(conn)
+	if err != nil {
+		return nil, err
+	}
+
 	// SSH 认证配置
 	var authMethods []ssh.AuthMethod
 	if sshPassword, ok := conn["ssh_password"].(string); ok && sshPassword != "" {
@@ -237,7 +242,7 @@ func (k *Service) setupSSHTunnel(conn map[string]any) (*sshTunnel, error) {
 	sshConfig := &ssh.ClientConfig{
 		User:            sshUser,
 		Auth:            authMethods,
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(), // WARNING: 仅用于开发环境
+		HostKeyCallback: hostKeyCallback,
 	}
 
 	addr := net.JoinHostPort(sshHost, fmt.Sprint(sshPort))
@@ -1044,6 +1049,10 @@ func (k *Service) Produce(topic string, key, value string, partition, num int, h
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
+	if topic == "" {
+		result.Err = "topic is required"
+		return result
+	}
 	if num < 1 {
 		result.Err = "message count must be positive"
 		return result
@@ -1083,31 +1092,20 @@ func (k *Service) Produce(topic string, key, value string, partition, num int, h
 	if key != "" {
 		keyBytes = []byte(key)
 	}
-	var records []*kgo.Record
-	for i := 0; i < num; i++ {
-		// partition < 0 表示自动分配（按 key hash 或轮询）；>= 0 时 kgo 直接使用指定分区
-		rec := &kgo.Record{
-			Topic:     topic,
-			Value:     data,
-			Key:       keyBytes,
-			Headers:   headers2,
-			Partition: -1,
-		}
-		if partition >= 0 {
-			rec.Partition = int32(partition)
-		}
-		records = append(records, rec)
+	record := kgo.Record{Topic: topic, Key: keyBytes, Value: data, Headers: headers2, Partition: -1}
+	if partition >= 0 {
+		record.Partition = int32(partition)
 	}
-	res := client.ProduceSync(ctx, records...)
-	if err := res.FirstErr(); err != nil {
-		result.Err = "Produce Error：" + err.Error()
+	acknowledged, err := produceRepeated(ctx, client.ProduceSync, record, num)
+	if err != nil {
+		result.Err = fmt.Sprintf("Produce failed: Kafka acknowledged %d of %d messages: %v", acknowledged, num, err)
 		return result
 	}
 	fmt.Printf("耗时：%.4f秒\n", time.Since(st).Seconds())
 	return result
 }
 
-// ReproduceMessages 将表格中显示的 Key/Value 和原始 Headers 回放到目标 topic。
+// ReproduceMessages 将消息回放到目标 topic。有 ReplayBytes 时保留原始 Key/Value，否则发送表格文本。
 // 在发送任何一条消息前，先验证所有行。
 func (k *Service) ReproduceMessages(targetTopic string, rows []any) *types.ResultResp {
 	result := &types.ResultResp{}
@@ -1143,6 +1141,12 @@ func (k *Service) ReproduceMessages(targetTopic string, rows []any) *types.Resul
 			Value:     []byte(value),
 			Partition: -1,
 		}
+		if raw, exists := m[replayBytesField]; exists {
+			if err := applyReplayBytes(rec, raw); err != nil {
+				result.Err = fmt.Sprintf("Invalid replay bytes at row %d: %v", i+1, err)
+				return result
+			}
+		}
 		if raw, exists := m["Headers"]; exists {
 			hs, ok := raw.(string)
 			if !ok {
@@ -1165,6 +1169,65 @@ func (k *Service) ReproduceMessages(targetTopic string, rows []any) *types.Resul
 	}
 	result.Result = map[string]any{"count": len(records)}
 	return result
+}
+
+const replayBytesField = "ReplayBytes"
+
+// Keep original bytes only when the displayed text cannot represent them.
+// Each override is either a base64 string or null (a Kafka null, not empty bytes).
+func addReplayBytes(row map[string]any, record *kgo.Record, key, value string) {
+	var raw map[string]any
+	for _, field := range [...]struct {
+		name, text string
+		data       []byte
+	}{{"Key", key, record.Key}, {"Value", value, record.Value}} {
+		if field.data != nil && string(field.data) == field.text && utf8.Valid(field.data) {
+			continue
+		}
+		if raw == nil {
+			raw = make(map[string]any, 2)
+		}
+		if field.data == nil {
+			raw[field.name] = nil
+		} else {
+			raw[field.name] = base64.StdEncoding.EncodeToString(field.data)
+		}
+	}
+	if raw != nil {
+		row[replayBytesField] = raw
+	}
+}
+
+func applyReplayBytes(record *kgo.Record, metadata any) error {
+	raw, ok := metadata.(map[string]any)
+	if !ok || raw == nil {
+		return errors.New("ReplayBytes must be an object")
+	}
+	for field, value := range raw {
+		var dest *[]byte
+		switch field {
+		case "Key":
+			dest = &record.Key
+		case "Value":
+			dest = &record.Value
+		default:
+			return fmt.Errorf("unexpected field %q", field)
+		}
+		if value == nil {
+			*dest = nil
+			continue
+		}
+		encoded, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("%s must be a base64 string or null", field)
+		}
+		data, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil {
+			return fmt.Errorf("%s: %w", field, err)
+		}
+		*dest = data
+	}
+	return nil
 }
 
 // Consumer 消费消息（单次拉取）。
@@ -1502,92 +1565,86 @@ func (k *Service) GetAcls() *types.ResultsResp {
 	return result
 }
 
-// parseAcl 解析 ACL map 并构建 ACLBuilder (保持健壮性)
-func (k *Service) parseAcl(acl map[string]any) (*kadm.ACLBuilder, error) {
-	// 安全获取字段并验证
-	principal, ok := acl["principal"].(string)
-	if !ok || principal == "" {
-		return nil, fmt.Errorf("invalid or missing principal")
-	}
-	resourceName, ok := acl["resourceName"].(string)
-	if !ok {
-		// 对于 CLUSTER 资源类型，resourceName 可能是 ""
-		resourceType, _ := acl["resourceType"].(string)
-		if strings.ToUpper(resourceType) != "CLUSTER" {
-			return nil, fmt.Errorf("invalid or missing resourceName")
-		}
+// parseAcl uses creation defaults only for new rules. A delete must identify
+// exactly the rule displayed by GetAcls, including its host and pattern type.
+func parseAcl(acl map[string]any, forDelete bool) (*kadm.ACLBuilder, error) {
+	principal, _ := acl["principal"].(string)
+	if principal == "" {
+		return nil, errors.New("invalid or missing principal")
 	}
 	operation, _ := acl["operation"].(string)
-	permissionType, ok := acl["permissionType"].(string)
-	if !ok || permissionType == "" {
-		return nil, fmt.Errorf("invalid or missing permissionType")
+	op, err := kmsg.ParseACLOperation(operation)
+	if err != nil || op <= kmsg.ACLOperationAny {
+		return nil, fmt.Errorf("a concrete ACL operation is required: %q", operation)
 	}
-	resourceType, ok := acl["resourceType"].(string)
-	if !ok || resourceType == "" {
-		return nil, fmt.Errorf("invalid or missing resourceType")
+	host, hostOK := acl["host"].(string)
+	if _, exists := acl["host"]; exists && !hostOK {
+		return nil, errors.New("host must be a string")
 	}
-	host, _ := acl["host"].(string)
 	if host == "" {
+		if forDelete {
+			return nil, errors.New("host is required to delete an ACL")
+		}
 		host = "*"
 	}
-
-	// 转换字符串到 kadm 枚举类型
-	var op kmsg.ACLOperation
-	switch strings.ToUpper(operation) {
-	case "ANY", "":
-		op = kmsg.ACLOperationAny
-	case "READ":
-		op = kmsg.ACLOperationRead
-	case "WRITE":
-		op = kmsg.ACLOperationWrite
-	case "CREATE":
-		op = kmsg.ACLOperationCreate
-	case "DESCRIBE":
-		op = kmsg.ACLOperationDescribe
-	case "DELETE":
-		op = kmsg.ACLOperationDelete
-	case "DESCRIBE_CONFIGS":
-		op = kmsg.ACLOperationDescribeConfigs
-	case "ALTER":
-		op = kmsg.ACLOperationAlter
-	case "ALTER_CONFIGS":
-		op = kmsg.ACLOperationAlterConfigs
-	case "CLUSTER_ACTION":
-		op = kmsg.ACLOperationClusterAction
-	case "IDEMPOTENT_WRITE":
-		op = kmsg.ACLOperationIdempotentWrite
-	default:
-		return nil, fmt.Errorf("unsupported operation: %s", operation)
+	patternName, patternOK := acl["patternType"].(string)
+	if _, exists := acl["patternType"]; exists && !patternOK {
+		return nil, errors.New("patternType must be a string")
 	}
+	if !forDelete && patternName == "" {
+		patternName = "LITERAL"
+	}
+	pattern, err := kmsg.ParseACLResourcePatternType(patternName)
+	if err != nil || (pattern != kmsg.ACLResourcePatternTypeLiteral && pattern != kmsg.ACLResourcePatternTypePrefixed) {
+		return nil, fmt.Errorf("patternType must be LITERAL or PREFIXED: %q", patternName)
+	}
+	builder := kadm.NewACLs().Operations(op).ResourcePatternType(pattern)
 
-	aclBuilder := kadm.NewACLs().Operations(op).ResourcePatternType(kmsg.ACLResourcePatternTypeLiteral)
-
-	switch strings.ToUpper(permissionType) {
+	permission, _ := acl["permissionType"].(string)
+	switch strings.ToUpper(permission) {
 	case "ALLOW":
-		aclBuilder.Allow(principal).AllowHosts(host)
+		builder.Allow(principal).AllowHosts(host)
 	case "DENY":
-		aclBuilder.Deny(principal).DenyHosts(host)
+		builder.Deny(principal).DenyHosts(host)
 	default:
-		return nil, fmt.Errorf("unsupported permissionType: %s", permissionType)
+		return nil, fmt.Errorf("permissionType must be ALLOW or DENY: %q", permission)
 	}
 
-	switch strings.ToUpper(resourceType) {
+	resourceType, _ := acl["resourceType"].(string)
+	resourceType = strings.ToUpper(resourceType)
+	resourceName, nameOK := acl["resourceName"].(string)
+	if _, exists := acl["resourceName"]; exists && !nameOK {
+		return nil, errors.New("resourceName must be a string")
+	}
+	if resourceName == "" && (forDelete || resourceType != "CLUSTER") {
+		return nil, errors.New("resourceName is required")
+	}
+	switch resourceType {
 	case "TOPIC":
-		aclBuilder.Topics(resourceName)
+		builder.Topics(resourceName)
 	case "GROUP":
-		aclBuilder.Groups(resourceName)
+		builder.Groups(resourceName)
 	case "CLUSTER":
-		// Cluster 资源名是固定的 "kafka-cluster"
-		aclBuilder.Clusters()
+		if resourceName != "" && resourceName != "kafka-cluster" {
+			return nil, errors.New("the CLUSTER resource name must be kafka-cluster")
+		}
+		builder.Clusters()
 	case "TRANSACTIONAL_ID":
-		aclBuilder.TransactionalIDs(resourceName)
+		builder.TransactionalIDs(resourceName)
 	case "DELEGATION_TOKEN":
-		aclBuilder.DelegationTokens(resourceName)
+		builder.DelegationTokens(resourceName)
 	default:
-		return nil, fmt.Errorf("unsupported resourceType: %s", resourceType)
+		return nil, fmt.Errorf("unsupported resourceType: %q", resourceType)
 	}
+	return builder, nil
+}
 
-	return aclBuilder, nil
+func aclResultError(verb string, err error, detail string) string {
+	message := fmt.Sprintf("Failed to %s ACL: %v", verb, err)
+	if detail != "" {
+		message += ": " + detail
+	}
+	return message
 }
 
 // CreateAcl 创建 ACL
@@ -1598,28 +1655,24 @@ func (k *Service) CreateAcl(acl map[string]any) *types.ResultResp {
 		result.Err = common.PleaseSelectErr
 		return result
 	}
-	ctx := context.Background()
-
-	aclBuilder, err := k.parseAcl(acl)
+	builder, err := parseAcl(acl, false)
 	if err != nil {
-		result.Err = fmt.Sprintf("Failed to parse ACL: %v", err)
+		result.Err = "Failed to parse ACL: " + err.Error()
 		return result
 	}
-
-	results, err := kac.CreateACLs(ctx, aclBuilder)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	results, err := kac.CreateACLs(ctx, builder)
 	if err != nil {
-		result.Err = fmt.Sprintf("Failed to create ACL: %v", err)
+		result.Err = aclResultError("create", err, "")
 		return result
 	}
-
-	// 检查创建结果
 	for _, res := range results {
 		if res.Err != nil {
-			result.Err = fmt.Sprintf("Failed to create ACL: %v", res.Err)
+			result.Err = aclResultError("create", res.Err, res.ErrMessage)
 			return result
 		}
 	}
-
 	return result
 }
 
@@ -1631,28 +1684,30 @@ func (k *Service) DeleteAcl(acl map[string]any) *types.ResultResp {
 		result.Err = common.PleaseSelectErr
 		return result
 	}
-	ctx := context.Background()
-
-	aclBuilder, err := k.parseAcl(acl)
+	builder, err := parseAcl(acl, true)
 	if err != nil {
-		result.Err = fmt.Sprintf("Failed to parse ACL: %v", err)
+		result.Err = "Failed to parse ACL: " + err.Error()
 		return result
 	}
-
-	results, err := kac.DeleteACLs(ctx, aclBuilder)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	results, err := kac.DeleteACLs(ctx, builder)
 	if err != nil {
-		result.Err = fmt.Sprintf("Failed to delete ACL: %v", err)
+		result.Err = aclResultError("delete", err, "")
 		return result
 	}
-
-	// 检查删除结果
 	for _, res := range results {
 		if res.Err != nil {
-			result.Err = fmt.Sprintf("Failed to delete ACL: %v", res.Err)
+			result.Err = aclResultError("delete", res.Err, res.ErrMessage)
 			return result
 		}
+		for _, acl := range res.Deleted {
+			if acl.Err != nil {
+				result.Err = aclResultError("delete", acl.Err, acl.ErrMessage)
+				return result
+			}
+		}
 	}
-
 	return result
 }
 
@@ -1708,44 +1763,36 @@ Topic积压详情:
 {{topics}}`
 	}
 
-	// 探测模板是否为 JSON 格式
-	var js json.RawMessage
-	isJSON := json.Unmarshal([]byte(strings.TrimSpace(template)), &js) == nil
-
-	// 构建topics部分
-	var topicsLines []string
+	topicsLines := make([]string, 0, len(alertReq.TopicLags))
 	for _, topic := range alertReq.TopicLags {
 		topicsLines = append(topicsLines, fmt.Sprintf("  %s: %d", topic.TopicName, topic.Lag))
 	}
-	var topicsStr string
-	if isJSON {
-		// 在 JSON 字符串中，换行符需要转义为 \n
-		topicsStr = strings.Join(topicsLines, "\\n")
-	} else {
-		topicsStr = strings.Join(topicsLines, "\n")
-	}
 
-	// 替换占位符（同时兼容 {{...}} 与 [...]）
-	msg := template
-	replacements := []struct{ old, new string }{
-		{"{{consumer_group}}", alertReq.ConsumerGroup},
-		{"[consumer_group]", alertReq.ConsumerGroup},
-		{"[group]", alertReq.ConsumerGroup},
-		{"{{total_lag}}", fmt.Sprintf("%d", alertReq.TotalLag)},
-		{"[total_lag]", fmt.Sprintf("%d", alertReq.TotalLag)},
-		{"[lag]", fmt.Sprintf("%d", alertReq.TotalLag)},
-		{"{{threshold}}", fmt.Sprintf("%d", alertReq.Threshold)},
-		{"[threshold]", fmt.Sprintf("%d", alertReq.Threshold)},
-		{"{{timestamp}}", alertReq.Timestamp},
-		{"[timestamp]", alertReq.Timestamp},
-		{"{{topics}}", topicsStr},
-		{"[topics]", topicsStr},
+	lag, threshold := fmt.Sprint(alertReq.TotalLag), fmt.Sprint(alertReq.Threshold)
+	numeric := []string{
+		"{{total_lag}}", lag, "[total_lag]", lag, "[lag]", lag,
+		"{{threshold}}", threshold, "[threshold]", threshold,
 	}
-	for _, r := range replacements {
-		msg = strings.ReplaceAll(msg, r.old, r.new)
+	// Recognize JSON independently of inserted text, allowing numeric
+	// placeholders to appear either inside or outside JSON strings.
+	isJSON := json.Valid([]byte(strings.NewReplacer(numeric...).Replace(template)))
+	encodeText := func(value string) string {
+		if !isJSON {
+			return value
+		}
+		quoted, _ := json.Marshal(value) // A string always marshals successfully.
+		return string(quoted[1 : len(quoted)-1])
 	}
-
-	return msg, nil
+	group := encodeText(alertReq.ConsumerGroup)
+	timestamp := encodeText(alertReq.Timestamp)
+	topics := encodeText(strings.Join(topicsLines, "\n"))
+	replacer := strings.NewReplacer(append(numeric,
+		"{{consumer_group}}", group, "[consumer_group]", group, "[group]", group,
+		"{{timestamp}}", timestamp, "[timestamp]", timestamp,
+		"{{topics}}", topics, "[topics]", topics,
+	)...)
+	// Do not interpret placeholder-like text that came from Kafka as a template.
+	return replacer.Replace(template), nil
 }
 
 // sendWebhookRequest 使用go-resty发送webhook请求

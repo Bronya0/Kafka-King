@@ -33,7 +33,7 @@
 - [x] 查看集群节点列表，支持动态配置broker、topic的配置项
 - [x] 支持消费者客户端，按照指定的group进行指定topic、size、timeout的消费，以表格的形式展示消息的各个维度信息
 - [x] 支持PLAIN、SSL、SASL、kerberos、sasl_plaintext等等
-- [x] 支持消息gzip、lz4、snappy、zstd压缩和解压缩
+- [x] 支持消息值的 gzip、LZ4、Snappy、Zstandard 压缩和解压缩。手动解压时，每条消息解压后的大小上限为 64 MiB，不影响 Kafka 批次压缩。
 - [x] 创建主题（支持批量）、删除主题，指定副本、分区
 - [x] 支持根据消费者组统计每个topic的消息总量、提交总量、积压量
 - [x] 支持查看topic的分区的详细信息（offset），并支持添加额外的分区
@@ -49,7 +49,9 @@
 - [x] 集群节点增强：Broker Controller 标记、LogDirs 磁盘目录占用分析、客户端 Quotas 配额管理
 - [x] 连接配置导入与导出：全部集群连接配置一键导出为 YAML，支持从 YAML/JSON 智能导入与合并
 - [x] 认证支持扩展：支持 OAUTHBEARER（静态 Token）、AWS MSK IAM 认证及 SSH 跳板机隧道多 Broker 代理
-- [x] 消息回放与导出：支持将选中的历史消息一键重放至其他 Topic，支持消息导出为 JSON/CSV
+- [x] 消息回放与导出：按捕获顺序回放到其他 Topic，默认保留原始 Key、Value 和 Headers，也可改发显示文本；支持将表格消息导出为 JSON/CSV
+
+**SSH 主机校验：** 建议在连接配置中填写跳板机的 OpenSSH 主机密钥指纹（`SHA256:...`），并从管理员或其他可信渠道获取。留空兼容旧连接，但不会校验 SSH 主机身份。
 
 # 下载
 - 方法1：右侧下载，或者点[下载地址](https://github.com/Bronya0/Kafka-King/releases)，展开【Assets】，选择自己的平台下载，支持windows、macos、linux（一般用不到）。
@@ -86,6 +88,7 @@ topic列表，各种操作
 
 # 参与开发
 安装 Go 1.26 或更新版本、Node.js 和 npm。Wails CLI 版本应与 `app/go.mod` 中的 Wails 依赖一致。
+Wails 通过 `npm ci` 按锁文件安装前端依赖；如果有意调整依赖，请在 `app/frontend` 运行 `npm install` 来更新锁文件。
 ```bash
 cd app
 go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.1
