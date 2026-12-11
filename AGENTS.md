@@ -82,7 +82,7 @@ repo-root/
 - CI triggers on **`release: created`** only (not on push or PR).
 - CI injects the release tag as version: `-ldflags="-X 'app/backend/common.Version=${{ github.ref_name }}'"`
 - Linux build requires system dependencies: `libgtk-3-dev libwebkit2gtk-4.0-dev build-essential`
-- Node version: 22.x, Go version: 1.24
+- Node version: 22.x, Go version: 1.26.x
 
 ## Key libraries
 

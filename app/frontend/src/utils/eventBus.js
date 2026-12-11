@@ -17,8 +17,10 @@
 
 // eventBus.js
 import mitt from 'mitt'
+import { ref } from 'vue'
 
 const emitter = mitt()
+export const connectionSwitching = ref(false)
 
 // 全局当前连接名，所有组件通过此共享
 let _currentConnectName = ''

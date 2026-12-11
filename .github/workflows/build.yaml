@@ -8,7 +8,8 @@ env:
   NODE_OPTIONS: "--max-old-space-size=4096"
   APP_NAME: 'Kafka-King'
   APP_WORKING_DIRECTORY: 'app'
-  GO_VERSION: '1.25'
+  GO_VERSION: '1.26'
+  WAILS_VERSION: 'v2.17.1'
   NODE_VERSION: "22.x"
 
 # https://docs.github.com/en/actions/using-github-hosted-runners/using-github-hosted-runners/about-github-hosted-runners#supported-runners-and-hardware-resources
@@ -42,9 +43,11 @@ jobs:
       - name: Build & Compress
         shell: pwsh # 确保使用 PowerShell
         run: |
-          go install github.com/wailsapp/wails/v2/cmd/wails@latest
           cd ${{ env.APP_WORKING_DIRECTORY }}
+          go install github.com/wailsapp/wails/v2/cmd/wails@${{ env.WAILS_VERSION }}
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           wails build -ldflags="-X 'app/backend/common.Version=${{ github.ref_name }}'" -o ${{ env.APP_NAME }}.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cd ..
           copy readme.md app\build\bin\
           copy LICENSE app\build\bin\
@@ -84,8 +87,8 @@ jobs:
       - name: Build & Compress
         shell: bash
         run: |
-          go install github.com/wailsapp/wails/v2/cmd/wails@latest
           cd ${{ env.APP_WORKING_DIRECTORY }}
+          go install github.com/wailsapp/wails/v2/cmd/wails@${{ env.WAILS_VERSION }}
           wails build -ldflags "-X 'app/backend/common.Version=${{ github.ref_name }}'" -platform darwin/universal -o ${{ env.APP_NAME }} 
           chmod +x build/bin/*/Contents/MacOS/*
           mkdir -p _build/ _dist/
@@ -140,8 +143,8 @@ jobs:
         run: |
           ARCH=$(uname -m)
           sudo apt-get update && sudo apt-get install libgtk-3-dev libwebkit2gtk-4.0-dev build-essential
-          go install github.com/wailsapp/wails/v2/cmd/wails@latest
           cd ${{ env.APP_WORKING_DIRECTORY }}
+          go install github.com/wailsapp/wails/v2/cmd/wails@${{ env.WAILS_VERSION }}
           wails build -ldflags="-X 'app/backend/common.Version=${{ github.ref_name }}'" -o ${{ env.APP_NAME }}
           cd ..
           mkdir _temp_dist

@@ -50,7 +50,7 @@
 
           <n-form-item>
             <n-flex>
-              <n-button @click="saveConfig" strong type="primary">{{ t('common.save') }}</n-button>
+              <n-button @click="saveConfig" :loading="saving" strong type="primary">{{ t('common.save') }}</n-button>
 
               <n-tooltip>
                 <template #trigger>
@@ -67,9 +67,9 @@
 </template>
 
 <script setup>
-import {computed, onMounted, ref} from 'vue'
+import {onMounted, ref} from 'vue'
 import {darkTheme, lightTheme, NButton, NForm, NFormItem, NInputNumber, NSelect, useMessage,} from 'naive-ui'
-import {GetConfig, SaveConfig} from '../../wailsjs/go/config/AppConfig'
+import {GetConfig, SavePreferences} from '../../wailsjs/go/config/AppConfig'
 import {GetProcessInfo} from '../../wailsjs/go/system/Update'
 
 import {WindowSetSize} from "../../wailsjs/runtime";
@@ -82,12 +82,12 @@ const {t} = useI18n()
 const message = useMessage()
 const theme = ref(lightTheme.name);
 const sys_info = ref("")
+const saving = ref(false)
 
 const config = ref({
   width: 1248,
   height: 768,
   language: 'en-US',
-  theme: theme.value,
 })
 const languageOptions = [
   {label: '中文', value: 'zh-CN'},
@@ -105,30 +105,33 @@ onMounted(async () => {
   console.info("初始化settings……")
 
   // 从后端加载配置
-  const loadedConfig = await GetConfig()
-  console.log(loadedConfig)
-  config.value = loadedConfig
-  theme.value = loadedConfig.theme;
+  const {width, height, language, theme: savedTheme} = await GetConfig()
+  config.value = {width, height, language}
+  theme.value = savedTheme
 
   await getSysInfo()
 })
 
 
 const saveConfig = async () => {
-  config.value.theme = theme.value
-  const err = await SaveConfig(config.value)
-  if (err !== "") {
-    message.error(t('message.saveErr') + "：" + err, {duration:  5000})
-    return
+  if (saving.value) return
+  const {width, height, language} = config.value
+  const selectedTheme = theme.value
+  saving.value = true
+  try {
+    const err = await SavePreferences(width, height, selectedTheme, language)
+    if (err) {
+      message.error(t('message.saveErr') + "：" + err, {duration: 5000})
+      return
+    }
+    WindowSetSize(width, height)
+    emitter.emit('update_theme', selectedTheme)
+    message.success(t('message.saveSuccess'))
+  } catch (error) {
+    message.error(t('message.saveErr') + "：" + error.message, {duration: 5000})
+  } finally {
+    saving.value = false
   }
-
-  WindowSetSize(config.value.width, config.value.height)
-
-  emitter.emit('update_theme', theme.value)
-  // 可以添加保存成功的提示
-  message.success(t('message.saveSuccess'))
-  config.value = await GetConfig()
-
 }
 
 

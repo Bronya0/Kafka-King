@@ -48,7 +48,7 @@
 
       <n-input-number v-model:value="refreshInterval" :min="1" @update:value="setFetchInterval"
         style="width: 100px; margin-right: 10px;" />
-      <n-button @click="toggleInspection" :loading="loading" :render-icon="renderIcon(MessageOutlined)">
+      <n-button @click="toggleInspection" :render-icon="renderIcon(MessageOutlined)">
         {{ isInspecting ? t('inspection.stopInspection') : t('inspection.startInspection') }}
       </n-button>
       {{ t('inspection.autoFetch', { interval: refreshInterval }) }}
@@ -105,7 +105,7 @@
 </template>
 
 <script setup>
-import { onMounted, ref, shallowRef } from 'vue';
+import { onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import * as echarts from 'echarts/core';
 import { GridComponent, LegendComponent, TitleComponent, ToolboxComponent, TooltipComponent } from 'echarts/components';
 import { LineChart } from 'echarts/charts';
@@ -152,13 +152,16 @@ const offsetData = ref({
   productionSpeed: {},
   consumptionSpeed: {},
 });
-const loading = ref(false);
 
 let echarts_theme = 'dark';
 
 const refreshInterval = ref(5);
 let intervalId = null;
 const isInspecting = ref(false);
+// Wails 调用不能取消；只有仍持有这个令牌的采样可以更新图表和告警。
+let activePoll = null;
+let optionsRequestId = 0;
+let unmounted = false;
 
 // 告警配置
 const showAlertConfig = ref(false);
@@ -170,12 +173,15 @@ const alertConfig = ref({
   message_template: '',
   check_interval: 5
 });
+let alertConfigVersion = 0;
+watch(alertConfig, () => { alertConfigVersion += 1; }, { deep: true, flush: 'sync' });
 
 onMounted(async () => {
   emitter.on('selectNode', selectNode);
   emitter.on('refreshTopic', refreshTopic);
 
   const loadedConfig = await GetConfig();
+  if (unmounted) return;
   echarts_theme = loadedConfig.theme === lightTheme.name ? 'light' : 'dark';
 
   // 加载告警配置
@@ -185,7 +191,9 @@ onMounted(async () => {
   }
 
   await getData();
+  if (unmounted) return;
   initChart();
+  updateChart();
 
   const storedSchemes = localStorage.getItem(monitorSchemesKey);
   if (storedSchemes) {
@@ -193,7 +201,15 @@ onMounted(async () => {
   }
 
   window.addEventListener('resize', handleResize);
+});
 
+onBeforeUnmount(() => {
+  unmounted = true;
+  stopInspection();
+  emitter.off('selectNode', selectNode);
+  emitter.off('refreshTopic', refreshTopic);
+  window.removeEventListener('resize', handleResize);
+  charts.forEach(chart => chart.value?.dispose());
 });
 
 // 在 script setup 中添加方法
@@ -275,17 +291,16 @@ const deleteScheme = (schemeId) => {
   }
 };
 
-const getIntervalInMilliseconds = () => {
-  return refreshInterval.value * 60 * 1000;
-};
 const setFetchInterval = () => {
-  if (intervalId) {
+  if (intervalId !== null) {
     clearInterval(intervalId);
     intervalId = null;
   }
-  // 仅在巡检进行中才重建定时器，避免未开始巡检时改间隔就“偷跑”轮询
-  if (!isInspecting.value) return;
-  intervalId = setInterval(fetchData, getIntervalInMilliseconds());
+  const delay = refreshInterval.value * 60 * 1000;
+  // 输入框清空时值为 null；只有巡检中且间隔有效时才启动定时器。
+  if (isInspecting.value && Number.isFinite(delay) && delay > 0) {
+    intervalId = setInterval(fetchData, delay);
+  }
 };
 
 const toggleInspection = () => {
@@ -297,7 +312,7 @@ const toggleInspection = () => {
 };
 
 
-const startInspection = async () => {
+const startInspection = () => {
   if (selectedTopics.value.length === 0 || !selectedGroup.value) {
     message.warning(t('message.selectTopicGroup'));
     return;
@@ -309,10 +324,8 @@ const startInspection = async () => {
 
 const stopInspection = () => {
   isInspecting.value = false;
-  if (intervalId) {
-    clearInterval(intervalId);
-    intervalId = null;
-  }
+  activePoll = null;
+  setFetchInterval();
 };
 
 
@@ -320,10 +333,9 @@ const refreshTopic = async () => {
   await getData();
 };
 
+const charts = [lag_chart, commit_chart, end_chart, productionSpeed_chart, consumptionSpeed_chart];
 const handleResize = () => {
-  [lag_chart, commit_chart, end_chart, productionSpeed_chart, consumptionSpeed_chart].forEach(chart => {
-    if (chart.value) chart.value.resize();
-  });
+  charts.forEach(chart => chart.value?.resize());
 };
 
 const initChart = () => {
@@ -366,7 +378,9 @@ const initChart = () => {
 };
 
 const clear_offset = () => {
+  activePoll = null;
   offsetData.value = { lag: {}, commit: {}, end: {}, productionSpeed: {}, consumptionSpeed: {} };
+  updateChart();
 };
 
 const updateChart = () => {
@@ -397,23 +411,28 @@ const updateChart = () => {
       });
     });
 
-    chart_map[k].setOption({
+    chart_map[k]?.setOption({
       xAxis: { data: xs },
       legend: { data: legendData },
       series,
-    });
+    }, { replaceMerge: ['series'] });
   }
 };
 
 const fetchData = async () => {
-  if (selectedTopics.value.length === 0 || !selectedGroup.value) {
+  if (!isInspecting.value || activePoll !== null) return;
+  const topics = [...selectedTopics.value];
+  const group = selectedGroup.value;
+  if (topics.length === 0 || !group) {
     message.warning(t('message.selectTopicGroup'));
     return;
   }
-  loading.value = true;
+  const poll = { topics, group, alertConfigVersion };
+  activePoll = poll;
 
   try {
-    const res = await GetTopicOffsets(selectedTopics.value, selectedGroup.value);
+    const res = await GetTopicOffsets(topics, group);
+    if (activePoll !== poll) return;
     if (res.err !== '') {
       message.error(res.err, { duration: 5000 });
     } else {
@@ -423,7 +442,7 @@ const fetchData = async () => {
       // 计算总积压
       let totalLag = 0;
 
-      selectedTopics.value.forEach(topic => {
+      topics.forEach(topic => {
         const endOffset = addOffsets(res.result.end_map[topic]) || 0;
         const commitOffset = addOffsets(res.result.commit_map[topic]) || 0;
         const lag = endOffset - commitOffset;
@@ -471,20 +490,22 @@ const fetchData = async () => {
 
       // 检查是否需要发送告警
       if (alertConfig.value.enabled && totalLag >= alertConfig.value.threshold) {
-        await checkAndSendAlert(totalLag, res);
+        await checkAndSendAlert(poll, totalLag, res);
       }
     }
   } catch (e) {
-    message.error(e.message, { duration: 5000 });
+    if (activePoll === poll) message.error(e.message, { duration: 5000 });
   } finally {
-    loading.value = false;
+    if (activePoll === poll) activePoll = null;
   }
 };
 
 const getData = async () => {
+  const requestId = ++optionsRequestId;
   console.log('Initializing consumer data');
   try {
     const [res, res2] = await Promise.all([GetTopics(), GetGroups()]);
+    if (unmounted || requestId !== optionsRequestId) return;
     if (res.err !== '' || res2.err !== '') {
       message.error(res.err || res2.err, { duration: 5000 });
     } else {
@@ -503,7 +524,7 @@ const getData = async () => {
         .sort((a, b) => (a.label > b.label ? 1 : -1)) || [];
     }
   } catch (e) {
-    message.error(e.message, { duration: 5000 });
+    if (!unmounted && requestId === optionsRequestId) message.error(e.message, { duration: 5000 });
   }
 };
 
@@ -539,15 +560,16 @@ const saveAlertConfig = () => {
 };
 
 // 检查并发送告警
-const checkAndSendAlert = async (totalLag, res) => {
-  if (!alertConfig.value.enabled) return;
+const checkAndSendAlert = async (poll, totalLag, res) => {
+  const isCurrentAlert = () => activePoll === poll && poll.alertConfigVersion === alertConfigVersion;
+  if (!isCurrentAlert()) return;
 
   try {
     const alertData = {
-      consumer_group: selectedGroup.value || '',
+      consumer_group: poll.group,
       total_lag: totalLag,
       threshold: alertConfig.value.threshold,
-      topic_lags: selectedTopics.value.map(topic => {
+      topic_lags: poll.topics.map(topic => {
         const endOffset = addOffsets(res?.result?.end_map?.[topic]) || 0;
         const commitOffset = addOffsets(res?.result?.commit_map?.[topic]) || 0;
         return { topic_name: topic, lag: endOffset - commitOffset };
@@ -557,6 +579,7 @@ const checkAndSendAlert = async (totalLag, res) => {
     console.log('发送告警数据:', alertData);
     console.log('告警配置:', alertConfig.value);
     const result = await CheckAndSendAlert(alertData, alertConfig.value);
+    if (!isCurrentAlert()) return;
     console.log('发送告警结果:', result);
     if (result.err) {
       console.error('发送告警失败:', result.err);
@@ -564,6 +587,7 @@ const checkAndSendAlert = async (totalLag, res) => {
       message.success(t('message.alertSent'));
     }
   } catch (error) {
+    if (!isCurrentAlert()) return;
     console.error('发送告警失败:', error);
     message.error(t('message.alertSendFailed'));
   }
@@ -576,8 +600,7 @@ const selectNode = async () => {
   group_data.value = [];
   selectedTopics.value = [];
   selectedGroup.value = null;
-  offsetData.value = { lag: {}, commit: {}, end: {}, productionSpeed: {}, consumptionSpeed: {} };
-  loading.value = false;
+  clear_offset();
   await getData();
 };
 </script>

@@ -73,7 +73,7 @@ import {
   SystemUpdateAltSharp
 } from '@vicons/material'
 import logo from '../assets/images/appicon.png'
-import {h, onMounted, ref, shallowRef, watch} from "vue";
+import {computed, h, onMounted, onUnmounted, ref, shallowRef} from "vue";
 import {BrowserOpenURL, Quit, WindowMaximise, WindowMinimise, WindowUnmaximise} from "../../wailsjs/runtime";
 import {CheckUpdate} from '../../wailsjs/go/system/Update'
 import {openUrl, renderIcon} from "../utils/common";
@@ -81,7 +81,7 @@ import {GetAppName, GetVersion} from "../../wailsjs/go/config/AppConfig";
 import emitter from "../utils/eventBus";
 import {useI18n} from "vue-i18n";
 
-const {t, locale} = useI18n()
+const {t} = useI18n()
 
 // defineProps(['options', 'value']);
 
@@ -101,8 +101,10 @@ let version = ref({
   body: "",
 })
 
-const subtitle = ref("")
 const currentNodeName = ref(null)
+const subtitle = computed(() => currentNodeName.value
+    ? `${t('header.c_node')}：【${currentNodeName.value}】`
+    : `${t('header.desc')} ${version.value.tag_name}`)
 
 const notification = useNotification()
 
@@ -112,17 +114,14 @@ onMounted(async () => {
 
   app_name.value = await GetAppName()
 
-  // const config = await GetConfig()
-  // MoonOrSunnyOutline.value = config.theme === lightTheme.name ? WbSunnyOutlined : NightlightRoundFilled
-  const v = await GetVersion()
-  version.value.tag_name = v
-  subtitle.value = t('header.desc') + " " + v
+  version.value.tag_name = await GetVersion()
   await checkForUpdates()
 })
 
+onUnmounted(() => emitter.off('selectNode', selectNode))
+
 const selectNode = (node) => {
   currentNodeName.value = node.name
-  subtitle.value = `${t('header.c_node')}：【` + node.name + "】"
 }
 
 const checkForUpdates = async () => {
@@ -189,14 +188,6 @@ const closeWindow = () => {
   Quit()
 }
 
-// 监听语言变化，按当前状态重建 subtitle（已连接时保留集群名，避免被覆盖丢失）
-watch(locale, () => {
-  if (currentNodeName.value) {
-    subtitle.value = `${t('header.c_node')}：【` + currentNodeName.value + "】"
-  } else {
-    subtitle.value = t('header.desc') + " " + version.value.tag_name
-  }
-})
 </script>
 
 <style scoped>

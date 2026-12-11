@@ -21,6 +21,7 @@
         :mode="'vertical'"
         :collapsed-icon-size="20"
         :value="props.value"
+        :disabled="connectionSwitching"
         @update:value="handleMenuSelect"
         :options="props.options"
         style="--wails-draggable:no-drag"
@@ -31,12 +32,12 @@
 
 <script setup>
 
-import emitter from "../utils/eventBus";
+import emitter, { connectionSwitching } from "../utils/eventBus";
 
 const props = defineProps(['options', 'value']);
 
 const handleMenuSelect = (key, item) => {
-  emitter.emit('menu_select', key)
+  if (!connectionSwitching.value) emitter.emit('menu_select', key)
 }
 
 </script>

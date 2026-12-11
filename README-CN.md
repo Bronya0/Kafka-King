@@ -85,9 +85,10 @@ topic列表，各种操作
 ![image](https://github.com/user-attachments/assets/da6d46da-4e24-41e3-843d-495c6cd32065)
 
 # 参与开发
-安装golang、node.js、npm，运行 go install github.com/wailsapp/wails/v2/cmd/wails@latest 安装 Wails CLI。
-```
+安装 Go 1.26 或更新版本、Node.js 和 npm。Wails CLI 版本应与 `app/go.mod` 中的 Wails 依赖一致。
+```bash
 cd app
+go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.1
 wails dev
 ```
 ## QQ交流群

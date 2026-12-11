@@ -62,7 +62,7 @@
 </template>
 
 <script setup>
-import {computed, onMounted, shallowRef} from 'vue'
+import {computed, onMounted, onUnmounted, provide, shallowRef} from 'vue'
 import {
   darkTheme,
   enUS,
@@ -90,7 +90,7 @@ import {
 } from '@vicons/material'
 import Header from './components/Header.vue'
 import Settings from './components/Settings.vue'
-import {GetConfig, SaveConfig} from "../wailsjs/go/config/AppConfig";
+import {EnsureLanguage, GetConfig} from "../wailsjs/go/config/AppConfig";
 import {SetSchemaRegistry} from "../wailsjs/go/service/Service";
 import {getLocalLanguage, renderIcon} from "./utils/common";
 import Aside from "./components/Aside.vue";
@@ -112,41 +112,59 @@ import ruRU from "./i18n/ru-RU";
 const {t, locale} = useI18n()
 const sidebarWidth = 48
 
-let headerClass = shallowRef('darkTheme')
-let naive_language = shallowRef(zhCN)
+const headerClass = shallowRef('darkTheme')
+const naive_language = shallowRef(zhCN)
+const Theme = shallowRef(darkTheme)
+let initialConfig
+let registryRestore
+let themeChanged = false
+let languageChanged = false
 
-let Theme = shallowRef(darkTheme)
-let config = {}
+function loadInitialConfig() {
+  return initialConfig ??= Promise.resolve().then(GetConfig).catch(error => {
+    console.warn('Could not read app preferences:', error)
+    return null
+  })
+}
+
+// Restore once for Consumer and for the Registry page. The latter waits for
+// this task so that a late restore cannot replace a new manual connection.
+function restoreSchemaRegistry() {
+  return registryRestore ??= loadInitialConfig().then(async config => {
+    const settings = config?.schema_registry
+    if (!settings?.url) return
+    const res = await SetSchemaRegistry(
+        settings.url, settings.user || '', settings.pass || '', settings.skip_tls === 'true')
+    if (res.err) console.warn('Schema Registry auto connect failed:', res.err)
+  }).catch(error => console.warn('Schema Registry auto connect failed:', error))
+}
+provide('schemaRegistryReady', restoreSchemaRegistry)
 
 onMounted(async () => {
-
-  // 从后端加载配置
-  config = await GetConfig()
-  // 自动恢复 Schema Registry 连接（Consumer 的 avro 解码依赖它）
-  if (config.schema_registry && config.schema_registry.url) {
-    SetSchemaRegistry(
-        config.schema_registry.url,
-        config.schema_registry.user || '',
-        config.schema_registry.pass || '',
-        config.schema_registry.skip_tls === 'true',
-    ).then(res => {
-      if (res.err !== "") {
-        console.warn('Schema Registry auto connect failed:', res.err)
-      }
-    })
-  }
-  // 设置主题
-  themeChange(config.theme)
-  // 初始化语言
-  await handleLanguageChange(config.language)
-  // =====================注册事件监听=====================
-  // 主题切换
-  emitter.on('update_theme', themeChange)
-  // 菜单切换
+  emitter.on('update_theme', handleThemeChange)
   emitter.on('menu_select', handleMenuSelect)
-  // 语言切换
   emitter.on('language_change', handleLanguageChange)
+  void restoreSchemaRegistry()
 
+  const config = await loadInitialConfig()
+  if (config && !themeChanged) themeChange(config.theme)
+  if (languageChanged) return
+  applyLanguage(config?.language)
+  if (!config || config.language) return
+
+  try {
+    const savedLanguage = await EnsureLanguage(locale.value)
+    if (!languageChanged) applyLanguage(savedLanguage)
+  } catch (error) {
+    // Keep the fallback locale usable even if the default can't be saved.
+    console.warn('Could not save the detected language:', error)
+  }
+})
+
+onUnmounted(() => {
+  emitter.off('update_theme', handleThemeChange)
+  emitter.off('menu_select', handleMenuSelect)
+  emitter.off('language_change', handleLanguageChange)
 })
 
 // 左侧菜单
@@ -235,6 +253,11 @@ function handleMenuSelect(key) {
 
 
 // 主题切换
+function handleThemeChange(newTheme) {
+  themeChanged = true
+  themeChange(newTheme)
+}
+
 function themeChange(newTheme) {
   Theme.value = newTheme === lightTheme.name ? lightTheme : darkTheme
   headerClass.value = newTheme === lightTheme.name ? "lightTheme" : "darkTheme"
@@ -249,28 +272,16 @@ const languageMap = {
   'ru-RU': ruRU,
 }
 
-// 语言切换
-// 未配置语言时，检查本地语言，合法则使用；否则使用默认语言
-async function handleLanguageChange(language) {
-  console.info("language配置：" + language);
+function handleLanguageChange(language) {
+  languageChanged = true
+  applyLanguage(language)
+}
 
-  const DEFAULT_LANGUAGE = 'en-US';
-  const localLanguage = getLocalLanguage();
-  const supportedLanguages = Object.keys(languageMap);
-
-  if (language === "" || language === null || language === undefined){
-    language =  supportedLanguages.includes(localLanguage) ? localLanguage : DEFAULT_LANGUAGE
-    config.language = language;
-    console.info("未配置语言，使用本地语言并保存配置：" + language);
-    await SaveConfig(config);
-  } else if (!supportedLanguages.includes(language)) {
-    // 配置了不支持的语言（如手改配置文件），回退默认
-    language = DEFAULT_LANGUAGE
-  }
-
-  console.info("selectedLanguage：" + language);
-  locale.value = language;
-  naive_language.value = languageMap[language];
+function applyLanguage(language) {
+  const requested = language || getLocalLanguage()
+  const selected = Object.prototype.hasOwnProperty.call(languageMap, requested) ? requested : 'en-US'
+  locale.value = selected
+  naive_language.value = languageMap[selected]
 }
 
 </script>

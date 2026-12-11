@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kadm"
+	"github.com/twmb/franz-go/pkg/kgo"
 )
 
 // ResetGroupOffsets 重置消费组的已提交 offset。
@@ -53,15 +54,6 @@ func (k *Service) ResetGroupOffsets(group string, topics []string, strategy stri
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	// 本应用占用的该 group 的消费者先断开，否则 broker 会拒绝提交（UNKNOWN_MEMBER_ID/ILLEGAL_GENERATION）
-	k.CloseAllStreams()
-	k.mutex.Lock()
-	if k.oneShot != nil && k.oneShot.client != nil {
-		k.oneShot.client.Close()
-		k.oneShot = nil
-	}
-	k.mutex.Unlock()
-
 	// 未指定 topics：用该 group 已提交过的 offsets 推断 topic 列表
 	if len(topics) == 0 {
 		fetched, err := kac.FetchOffsets(ctx, group)
@@ -82,51 +74,75 @@ func (k *Service) ResetGroupOffsets(group string, topics []string, strategy stri
 		}
 	}
 
-	var target kadm.Offsets
-	switch strings.ToLower(strategy) {
+	strategy = strings.ToLower(strategy)
+	var (
+		listed    kadm.ListedOffsets
+		err       error
+		operation string
+	)
+	switch strategy {
 	case "start":
-		listed, err := kac.ListStartOffsets(ctx, topics...)
-		if err != nil {
-			result.Err = "ListStartOffsets Error：" + err.Error()
+		operation = "ListStartOffsets"
+		listed, err = kac.ListStartOffsets(ctx, topics...)
+	case "end", "absolute":
+		if strategy == "absolute" && value < 0 {
+			result.Err = "offset must be >= 0"
 			return result
 		}
-		target = listed.Offsets()
-	case "end":
-		listed, err := kac.ListEndOffsets(ctx, topics...)
-		if err != nil {
-			result.Err = "ListEndOffsets Error：" + err.Error()
-			return result
-		}
-		target = listed.Offsets()
+		operation = "ListEndOffsets"
+		listed, err = kac.ListEndOffsets(ctx, topics...)
 	case "timestamp":
 		if value <= 0 {
 			result.Err = "timestamp must be positive milliseconds"
 			return result
 		}
-		listed, err := kac.ListOffsetsAfterMilli(ctx, value, topics...)
-		if err != nil {
-			result.Err = "ListOffsetsAfterMilli Error：" + err.Error()
-			return result
-		}
-		target = listed.Offsets()
-	case "absolute":
-		if value < 0 {
-			result.Err = "offset must be >= 0"
-			return result
-		}
-		target = kadm.Offsets{}
-		ends, err := kac.ListEndOffsets(ctx, topics...)
-		if err != nil {
-			result.Err = "ListEndOffsets Error：" + err.Error()
-			return result
-		}
-		ends.Each(func(l kadm.ListedOffset) {
-			target.AddOffset(l.Topic, l.Partition, value, -1)
-		})
+		operation = "ListOffsetsAfterMilli"
+		listed, err = kac.ListOffsetsAfterMilli(ctx, value, topics...)
 	default:
 		result.Err = fmt.Sprintf("unsupported reset strategy: %s", strategy)
 		return result
 	}
+
+	// Kafka 可能只报告分区级错误；先验证整批，再提交任何 offset。
+	if err == nil {
+		err = listed.Error()
+	}
+	if err != nil {
+		result.Err = operation + " Error：" + err.Error()
+		return result
+	}
+	target := kadm.Offsets{}
+	for _, partitions := range listed {
+		for _, l := range partitions {
+			at, epoch := l.Offset, l.LeaderEpoch
+			if strategy == "absolute" {
+				at, epoch = value, -1
+			}
+			if at < 0 {
+				result.Err = fmt.Sprintf("invalid offset for %s-%d: %d", l.Topic, l.Partition, at)
+				return result
+			}
+			target.AddOffset(l.Topic, l.Partition, at, epoch)
+		}
+	}
+	if len(target) == 0 {
+		result.Err = "no partitions found for offset reset"
+		return result
+	}
+
+	// 只断开当前集群中属于目标组的本地客户端，避免中断其他消费组。
+	k.mutex.Lock()
+	if k.kac != kac {
+		k.mutex.Unlock()
+		result.Err = "Kafka connection changed; retry the offset reset"
+		return result
+	}
+	k.stopStreamsLocked(group)
+	if k.oneShot != nil && k.oneShot.client != nil && k.oneShot.client.OptValue(kgo.ConsumerGroup) == group {
+		k.oneShot.client.Close()
+		k.oneShot = nil
+	}
+	k.mutex.Unlock()
 
 	committed, err := kac.CommitOffsets(ctx, group, target)
 	if err != nil {
@@ -167,53 +183,52 @@ func (k *Service) DeleteRecords(topic string, partitions []int32, offset int64) 
 		result.Err = "topic is required"
 		return result
 	}
+	if offset < -1 {
+		result.Err = "offset must be -1 or >= 0"
+		return result
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	os := kadm.Offsets{}
+	ends, err := kac.ListEndOffsets(ctx, topic)
+	if err == nil {
+		err = ends.Error()
+	}
+	if err != nil {
+		result.Err = "ListEndOffsets Error：" + err.Error()
+		return result
+	}
 	if len(partitions) == 0 {
-		// 全部分区：用 end offsets 确定分区集合
-		ends, err := kac.ListEndOffsets(ctx, topic)
-		if err != nil {
-			result.Err = "ListEndOffsets Error：" + err.Error()
-			return result
-		}
-		ends.Each(func(l kadm.ListedOffset) {
-			at := offset
-			if offset < 0 {
-				at = l.Offset // 删除全部
-			} else if at > l.Offset {
-				// 目标 offset 超过分区水位（该分区消息不足），钳制为删除全部
-				at = l.Offset
-			}
-			os.AddOffset(l.Topic, l.Partition, at, -1)
-		})
-	} else {
-		ends, err := kac.ListEndOffsets(ctx, topic)
-		if err != nil {
-			result.Err = "ListEndOffsets Error：" + err.Error()
-			return result
-		}
-		endByPartition := map[int32]int64{}
-		ends.Each(func(l kadm.ListedOffset) {
-			endByPartition[l.Partition] = l.Offset
-		})
-		for _, p := range partitions {
-			at := offset
-			if end, ok := endByPartition[p]; ok {
-				if offset < 0 {
-					at = end // -1：删除该分区全部已存在消息
-				} else if at > end {
-					// 目标 offset 超过分区水位（该分区消息不足），钳制为删除全部
-					at = end
-				}
-			}
-			os.AddOffset(topic, p, at, -1)
+		for p := range ends[topic] {
+			partitions = append(partitions, p)
 		}
 	}
+	if len(partitions) == 0 {
+		result.Err = fmt.Sprintf("no partitions found for topic %s", topic)
+		return result
+	}
 
-	resps, err := kac.DeleteRecords(ctx, os)
+	// 先检查所有目标分区；不要在报错前删除同一批中的有效分区。
+	target := kadm.Offsets{}
+	for _, p := range partitions {
+		end, ok := ends.Lookup(topic, p)
+		if !ok || p < 0 || end.Offset < 0 {
+			result.Err = fmt.Sprintf("no valid end offset for %s-%d", topic, p)
+			return result
+		}
+		at := offset
+		if at == -1 {
+			at = end.Offset // 只删除查询水位时已经存在的消息。
+		} else if at > end.Offset {
+			// 只有 -1 明确表示清空，不能把越界的显式 offset 静默当成清空。
+			result.Err = fmt.Sprintf("delete offset %d exceeds end offset %d for %s-%d", offset, end.Offset, topic, p)
+			return result
+		}
+		target.AddOffset(topic, p, at, -1)
+	}
+
+	resps, err := kac.DeleteRecords(ctx, target)
 	if err != nil {
 		result.Err = "DeleteRecords Error：" + err.Error()
 		return result

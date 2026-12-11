@@ -25,7 +25,9 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -33,12 +35,24 @@ import (
 	"github.com/twmb/franz-go/pkg/sr"
 )
 
+var errSRConnectionChanged = errors.New("schema registry connection changed")
+
+type srConnectAttempt struct{ cancel context.CancelFunc }
+
+// cancelSRConnectLocked must be called with srMu held.
+func (k *Service) cancelSRConnectLocked() {
+	if k.srAttempt != nil {
+		k.srAttempt.cancel()
+		k.srAttempt = nil
+	}
+}
+
 // SetSchemaRegistry 配置 Schema Registry 连接（URL、Basic 认证、跳过 TLS 验证）。
 // 连接成功后，Consumer 页面即可选择 avro / sr_json / sr_pb 解码。
 func (k *Service) SetSchemaRegistry(url string, user string, pass string, skipTLS bool) *types.ResultResp {
 	result := &types.ResultResp{}
+	url = strings.TrimSpace(url)
 	if url == "" {
-		k.clearSR()
 		result.Err = "url is required"
 		return result
 	}
@@ -62,16 +76,28 @@ func (k *Service) SetSchemaRegistry(url string, user string, pass string, skipTL
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if _, err := cl.Subjects(ctx); err != nil {
+	attempt := &srConnectAttempt{cancel: cancel}
+	k.srMu.Lock()
+	k.cancelSRConnectLocked()
+	k.srAttempt = attempt
+	k.srMu.Unlock()
+
+	_, err = cl.Subjects(ctx)
+	k.srMu.Lock()
+	defer k.srMu.Unlock()
+	if k.srAttempt != attempt {
+		result.Err = errSRConnectionChanged.Error()
+		return result
+	}
+	k.srAttempt = nil
+	if err != nil {
 		result.Err = "SchemaRegistry connect failed：" + err.Error()
 		return result
 	}
 
-	k.srMu.Lock()
 	k.srClient = cl
 	k.srCodecs = map[int]string{}
 	k.srURL = url
-	k.srMu.Unlock()
 	return result
 }
 
@@ -104,23 +130,42 @@ func (k *Service) GetSRSubjects() *types.ResultsResp {
 		result.Err = "Subjects Error：" + err.Error()
 		return result
 	}
-
-	compatResults := cl.Compatibility(ctx, subjects...)
-	compatMap := map[string]string{}
-	for _, c := range compatResults {
-		if c.Subject != "" {
-			compatMap[c.Subject] = c.Level.String()
-		}
+	if !k.isCurrentSRClient(cl) {
+		result.Err = errSRConnectionChanged.Error()
+		return result
+	}
+	if len(subjects) == 0 {
+		return result
 	}
 
+	compatResults := cl.Compatibility(sr.WithParams(ctx, sr.DefaultToGlobal), subjects...)
+	compatMap := make(map[string]string, len(subjects))
+	for _, c := range compatResults {
+		if c.Err != nil {
+			result.Err = fmt.Sprintf("Compatibility for subject %q: %v", c.Subject, c.Err)
+			return result
+		}
+		compatMap[c.Subject] = c.Level.String()
+	}
+
+	rows := make([]any, 0, len(subjects))
 	for _, s := range subjects {
-		versions, _ := cl.SubjectVersions(ctx, s)
-		result.Results = append(result.Results, map[string]any{
+		versions, err := cl.SubjectVersions(ctx, s)
+		if err != nil {
+			result.Err = fmt.Sprintf("SubjectVersions for subject %q: %v", s, err)
+			return result
+		}
+		rows = append(rows, map[string]any{
 			"subject":       s,
 			"version_count": len(versions),
 			"compatibility": compatMap[s],
 		})
 	}
+	if !k.isCurrentSRClient(cl) {
+		result.Err = errSRConnectionChanged.Error()
+		return result
+	}
+	result.Results = rows
 	return result
 }
 
@@ -139,6 +184,11 @@ func (k *Service) GetSRSubjectVersions(subject string) *types.ResultResp {
 		result.Err = "SubjectVersions Error：" + err.Error()
 		return result
 	}
+	slices.Sort(versions)
+	if !k.isCurrentSRClient(cl) {
+		result.Err = errSRConnectionChanged.Error()
+		return result
+	}
 	result.Result = map[string]any{"versions": versions}
 	return result
 }
@@ -153,18 +203,6 @@ func (k *Service) GetSRSchema(subject string, version int) *types.ResultResp {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	if version < 0 {
-		vs, err := cl.SubjectVersions(ctx, subject)
-		if err != nil {
-			result.Err = "SubjectVersions Error：" + err.Error()
-			return result
-		}
-		if len(vs) == 0 {
-			result.Err = "no versions for subject " + subject
-			return result
-		}
-		version = vs[len(vs)-1]
-	}
 	ss, err := cl.SchemaByVersion(ctx, subject, version)
 	if err != nil {
 		result.Err = "SchemaByVersion Error：" + err.Error()
@@ -177,6 +215,10 @@ func (k *Service) GetSRSchema(subject string, version int) *types.ResultResp {
 			"subject": r.Subject,
 			"version": r.Version,
 		})
+	}
+	if !k.isCurrentSRClient(cl) {
+		result.Err = errSRConnectionChanged.Error()
+		return result
 	}
 	result.Result = map[string]any{
 		"subject": ss.Subject,
@@ -200,15 +242,18 @@ func (k *Service) DeleteSRSubject(subject string, hard bool) *types.ResultResp {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	versions, err := cl.DeleteSubject(ctx, subject, sr.SoftDelete)
-	if err != nil {
+	var srErr *sr.ResponseError
+	if err != nil && (!hard || !errors.As(err, &srErr) || srErr.ErrorCode != sr.ErrSubjectSoftDeleted.Code) {
 		result.Err = "DeleteSubject Error：" + err.Error()
 		return result
 	}
 	if hard {
-		if _, err := cl.DeleteSubject(ctx, subject, sr.HardDelete); err != nil {
+		permanentVersions, err := cl.DeleteSubject(ctx, subject, sr.HardDelete)
+		if err != nil {
 			result.Err = "DeleteSubject(hard) Error：" + err.Error()
 			return result
 		}
+		versions = permanentVersions
 	}
 	result.Result = map[string]any{"deleted_versions": versions}
 	return result
@@ -298,8 +343,15 @@ func (k *Service) getSRClient() (*sr.Client, error) {
 	return k.srClient, nil
 }
 
+func (k *Service) isCurrentSRClient(client *sr.Client) bool {
+	k.srMu.Lock()
+	defer k.srMu.Unlock()
+	return k.srClient == client
+}
+
 func (k *Service) clearSR() {
 	k.srMu.Lock()
+	k.cancelSRConnectLocked()
 	k.srClient = nil
 	k.srURL = ""
 	k.srCodecs = map[int]string{}
@@ -326,16 +378,19 @@ func (k *Service) decodeValue(data []byte, decode string) (string, error) {
 	case "avro":
 		return k.decodeConfluentAvro(data)
 	case "sr_json":
-		payload, id, err := stripConfluentHeader(data)
+		payload, _, err := stripConfluentHeader(data)
 		if err != nil {
 			return string(data), nil // 无头，原样返回
 		}
-		_ = id
 		return string(payload), nil
 	case "sr_pb":
 		payload, id, err := stripConfluentHeader(data)
 		if err != nil {
 			return string(data), nil
+		}
+		payload, err = stripConfluentProtobufIndexes(payload)
+		if err != nil {
+			return "", fmt.Errorf("invalid Confluent Protobuf message indexes: %w", err)
 		}
 		return fmt.Sprintf("schemaId=%d\npayload(hex)=%s", id, hex.EncodeToString(payload)), nil
 	default:
@@ -351,6 +406,24 @@ func stripConfluentHeader(data []byte) (payload []byte, schemaID int, err error)
 	return data[5:], int(binary.BigEndian.Uint32(data[1:5])), nil
 }
 
+func stripConfluentProtobufIndexes(payload []byte) ([]byte, error) {
+	// The index array is encoded with zig-zag varints. A zero length byte
+	// is the shortcut for [0], so there are no more index bytes to skip.
+	count, n := binary.Varint(payload)
+	if n <= 0 || count < 0 || count > int64(len(payload)-n) {
+		return nil, sr.ErrBadHeader
+	}
+	payload = payload[n:]
+	for range count {
+		index, n := binary.Varint(payload)
+		if n <= 0 || index < 0 {
+			return nil, sr.ErrBadHeader
+		}
+		payload = payload[n:]
+	}
+	return payload, nil
+}
+
 // decodeConfluentAvro 解码 Confluent Avro 消息：从 Schema Registry 取 schema 编译后解码为 JSON。
 func (k *Service) decodeConfluentAvro(data []byte) (string, error) {
 	payload, schemaID, err := stripConfluentHeader(data)
@@ -361,9 +434,16 @@ func (k *Service) decodeConfluentAvro(data []byte) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	parsed, err := avro.Parse(schema)
+	// The process-wide Avro name cache can resolve references to schemas from
+	// another Registry. Only names declared in this resolved schema are valid.
+	parsed, err := avro.ParseWithCache(schema, "", new(avro.SchemaCache))
 	if err != nil {
 		return "", fmt.Errorf("parse avro schema failed: %w", err)
+	}
+	if parsed.Type() == avro.Bytes {
+		// Confluent writes top-level Avro bytes without the Avro length prefix.
+		encoded := make([]byte, 0, binary.MaxVarintLen64+len(payload))
+		payload = append(binary.AppendVarint(encoded, int64(len(payload))), payload...)
 	}
 	var v any
 	if err := avro.Unmarshal(parsed, payload, &v); err != nil {
@@ -396,13 +476,24 @@ func (k *Service) avroSchemaByID(id int) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("SchemaByID(%d) failed: %w", id, err)
 	}
-	s := ss.Schema
+	if ss.Type != sr.TypeAvro {
+		return "", fmt.Errorf("schema ID %d is %s, not AVRO", id, ss.Type)
+	}
+	if len(ss.References) != 0 {
+		ss, err = cl.SchemaByID(sr.WithParams(ctx, sr.Format("resolved")), id)
+		if err != nil {
+			return "", fmt.Errorf("resolve Avro schema ID %d: %w", id, err)
+		}
+	}
 
 	k.srMu.Lock()
+	defer k.srMu.Unlock()
+	if k.srClient != cl {
+		return "", errSRConnectionChanged
+	}
 	if k.srCodecs == nil {
 		k.srCodecs = map[int]string{}
 	}
-	k.srCodecs[id] = s
-	k.srMu.Unlock()
-	return s, nil
+	k.srCodecs[id] = ss.Schema
+	return ss.Schema, nil
 }

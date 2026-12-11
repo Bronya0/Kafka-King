@@ -128,19 +128,23 @@ func TestFakeConnectAndTopics(t *testing.T) {
 		t.Fatal("seeded topic not found")
 	}
 
-	mustOk(t, "CreateTopics", s.CreateTopics([]string{"t1", "t2"}, 2, 1, nil).Err)
+	const initialPartitions, additionalPartitions = 2, 3
+	mustOk(t, "CreateTopics", s.CreateTopics([]string{"t1", "t2"}, initialPartitions, 1, nil).Err)
 	mustOk(t, "GetTopicConfig", s.GetTopicConfig("t1").Err)
-	mustOk(t, "CreatePartitions", s.CreatePartitions([]string{"t1"}, 3).Err)
+	mustOk(t, "CreatePartitions", s.CreatePartitions([]string{"t1"}, additionalPartitions).Err)
 	mustOk(t, "DeleteTopic", s.DeleteTopic([]string{"t2"}).Err)
 
 	res = s.GetTopics(true)
+	mustOk(t, "GetTopics after topic changes", res.Err)
 	for _, r := range res.Results {
 		if m, ok := r.(map[string]any); ok && m["topic"] == "t1" {
-			if m["partition_count"].(int) != 3 {
-				t.Fatalf("t1 partitions after add: %v", m["partition_count"])
+			if got, want := m["partition_count"], initialPartitions+additionalPartitions; got != want {
+				t.Fatalf("t1 partition count after expansion = %v, want %d", got, want)
 			}
+			return
 		}
 	}
+	t.Fatal("t1 topic not found after expansion")
 }
 
 func TestFakeBrokers(t *testing.T) {
@@ -166,7 +170,7 @@ func TestFakeProduceConsume(t *testing.T) {
 	// 指定分区发送
 	mustOk(t, "Produce partition=0", s.Produce("topic-c", "p", "pv", 0, 2, nil, "").Err)
 
-	res := s.Consumer("topic-c", "__kafka_king_auto_generate__", 100, 10, "", "read_uncommitted", false, false, 0, 0, "utf8")
+	res := s.Consumer("topic-c", "__kafka_king_auto_generate__", 100, 10, "", "read_uncommitted", false, false, 0, -1, "utf8")
 	mustOk(t, "Consumer", res.Err)
 	if len(res.Results) != 12 {
 		t.Fatalf("expected 12 messages, got %d", len(res.Results))
@@ -232,7 +236,7 @@ func TestFakeGzipRoundTrip(t *testing.T) {
 	s, _ := newFakeCluster(t, "topic-gz")
 
 	mustOk(t, "Produce gzip", s.Produce("topic-gz", "g", "gz-value", -1, 1, nil, "gzip").Err)
-	res := s.Consumer("topic-gz", "__kafka_king_auto_generate__", 100, 10, "gzip", "read_uncommitted", false, false, 0, 0, "utf8")
+	res := s.Consumer("topic-gz", "__kafka_king_auto_generate__", 100, 10, "gzip", "read_uncommitted", false, false, 0, -1, "utf8")
 	mustOk(t, "Consumer gzip", res.Err)
 	found := false
 	for _, r := range res.Results {
@@ -249,14 +253,14 @@ func TestFakeReproduceMessages(t *testing.T) {
 	s, _ := newFakeCluster(t, "topic-src", "topic-dst")
 
 	mustOk(t, "Produce", s.Produce("topic-src", "k", "hello", -1, 3, nil, "").Err)
-	res := s.Consumer("topic-src", "__kafka_king_auto_generate__", 10, 10, "", "read_uncommitted", false, false, 0, 0, "utf8")
+	res := s.Consumer("topic-src", "__kafka_king_auto_generate__", 10, 10, "", "read_uncommitted", false, false, 0, -1, "utf8")
 	mustOk(t, "Consumer src", res.Err)
 	if len(res.Results) != 3 {
 		t.Fatalf("expected 3 messages, got %d", len(res.Results))
 	}
 	mustOk(t, "ReproduceMessages", s.ReproduceMessages("topic-dst", res.Results).Err)
 
-	res = s.Consumer("topic-dst", "__kafka_king_auto_generate__", 10, 10, "", "read_uncommitted", false, false, 0, 0, "utf8")
+	res = s.Consumer("topic-dst", "__kafka_king_auto_generate__", 10, 10, "", "read_uncommitted", false, false, 0, -1, "utf8")
 	mustOk(t, "Consumer dst", res.Err)
 	if len(res.Results) != 3 {
 		t.Fatalf("expected 3 reproduced messages, got %d", len(res.Results))
@@ -268,7 +272,7 @@ func TestFakeResetGroupOffsets(t *testing.T) {
 
 	mustOk(t, "Produce", s.Produce("topic-r", "k", "v", 0, 10, nil, "").Err)
 	// 用固定 group 消费并提交
-	res := s.Consumer("topic-r", "g-reset", 5, 10, "", "read_uncommitted", true, false, 0, 0, "utf8")
+	res := s.Consumer("topic-r", "g-reset", 5, 10, "", "read_uncommitted", true, false, 0, -1, "utf8")
 	mustOk(t, "Consumer", res.Err)
 	if len(res.Results) != 5 {
 		t.Fatalf("expected 5 messages, got %d", len(res.Results))
@@ -300,28 +304,36 @@ func TestFakeResetGroupOffsets(t *testing.T) {
 }
 
 func TestFakeDeleteRecords(t *testing.T) {
-	s, _ := newFakeCluster(t, "topic-d")
+	const topic = "topic-d"
+	s, _ := newFakeCluster(t, topic)
+	t.Cleanup(func() { s.Close(context.Background()) })
 
-	mustOk(t, "Produce", s.Produce("topic-d", "k", "v", 0, 10, nil, "").Err)
-
-	res := s.DeleteRecords("topic-d", nil, 5)
-	mustOk(t, "DeleteRecords(5)", res.Err)
-
-	offs := s.GetTopicOffsets([]string{"topic-d"}, "any-group")
-	mustOk(t, "GetTopicOffsets", offs.Err)
-	startMap := offsetMap(t, offs.Result, "start_map")
-	if at := offsetAt(t, startMap, "topic-d", 0); at != 5 {
-		t.Fatalf("after delete, start offset = %d, want 5", at)
+	counts := []int{10, 8, 6}
+	for part, count := range counts {
+		mustOk(t, "Produce", s.Produce(topic, "k", "v", part, count, nil, "").Err)
 	}
 
-	// 删除全部
-	res = s.DeleteRecords("topic-d", nil, -1)
-	mustOk(t, "DeleteRecords(all)", res.Err)
-	offs = s.GetTopicOffsets([]string{"topic-d"}, "any-group")
+	mustOk(t, "DeleteRecords(5)", s.DeleteRecords(topic, nil, 5).Err)
+	offs := s.GetTopicOffsets([]string{topic}, "any-group")
+	mustOk(t, "GetTopicOffsets after delete", offs.Err)
+	startMap := offsetMap(t, offs.Result, "start_map")
+	for part := range counts {
+		if at := offsetAt(t, startMap, topic, int32(part)); at != 5 {
+			t.Fatalf("partition %d after delete: start=%d, want 5", part, at)
+		}
+	}
+
+	mustOk(t, "DeleteRecords(all)", s.DeleteRecords(topic, nil, -1).Err)
+	offs = s.GetTopicOffsets([]string{topic}, "any-group")
+	mustOk(t, "GetTopicOffsets after delete all", offs.Err)
 	startMap = offsetMap(t, offs.Result, "start_map")
 	endMap := offsetMap(t, offs.Result, "end_map")
-	if at := offsetAt(t, startMap, "topic-d", 0); at != offsetAt(t, endMap, "topic-d", 0) {
-		t.Fatalf("after delete all: start=%d end=%d", at, offsetAt(t, endMap, "topic-d", 0))
+	for part, count := range counts {
+		start := offsetAt(t, startMap, topic, int32(part))
+		end := offsetAt(t, endMap, topic, int32(part))
+		if start != end || end != int64(count) {
+			t.Fatalf("partition %d after delete all: start=%d end=%d, want both %d", part, start, end, count)
+		}
 	}
 }
 
@@ -386,8 +398,7 @@ func TestFakeStreamMulti(t *testing.T) {
 	var mu sync.Mutex
 	received := map[string]int{}
 	ended := map[string]bool{}
-	origHook := testEventHook
-	testEventHook = func(name string, data any) {
+	s.eventHook = func(name string, data any) {
 		switch name {
 		case "consumer-msg":
 			if ev, ok := data.(streamMsgEvent); ok {
@@ -403,10 +414,9 @@ func TestFakeStreamMulti(t *testing.T) {
 			}
 		}
 	}
-	defer func() { testEventHook = origHook }()
 
-	mustOk(t, "StartStream a", s.StartStreamConsumer("s-a", "stream-a", "__kafka_king_auto_generate__", 10, 2, "", "read_uncommitted", false, false, 0, 0, "utf8").Err)
-	mustOk(t, "StartStream b", s.StartStreamConsumer("s-b", "stream-b", "__kafka_king_auto_generate__", 10, 2, "", "read_uncommitted", false, false, 0, 0, "utf8").Err)
+	mustOk(t, "StartStream a", s.StartStreamConsumer("s-a", "stream-a", "__kafka_king_auto_generate__", 10, 2, "", "read_uncommitted", false, false, 0, -1, "utf8").Err)
+	mustOk(t, "StartStream b", s.StartStreamConsumer("s-b", "stream-b", "__kafka_king_auto_generate__", 10, 2, "", "read_uncommitted", false, false, 0, -1, "utf8").Err)
 
 	// 两路流同时收到各自 topic 的消息
 	mustOk(t, "Produce a", s.Produce("stream-a", "k", "a1", -1, 3, nil, "").Err)
@@ -458,7 +468,7 @@ func TestFakeStreamCommit(t *testing.T) {
 
 	mustOk(t, "Produce", s.Produce("stream-commit", "k", "v", 0, 5, nil, "").Err)
 	mustOk(t, "StartStream",
-		s.StartStreamConsumer("s-c", "stream-commit", "g-stream", 10, 2, "", "read_uncommitted", true, false, 0, 0, "utf8").Err)
+		s.StartStreamConsumer("s-c", "stream-commit", "g-stream", 10, 2, "", "read_uncommitted", true, false, 0, -1, "utf8").Err)
 
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
@@ -534,7 +544,7 @@ func TestFakeSchemaRegistryAndAvro(t *testing.T) {
 	}
 
 	// 用 avro 解码消费
-	res := s.Consumer("topic-avro", "__kafka_king_auto_generate__", 10, 10, "", "read_uncommitted", false, false, 0, 0, "avro")
+	res := s.Consumer("topic-avro", "__kafka_king_auto_generate__", 10, 10, "", "read_uncommitted", false, false, 0, -1, "avro")
 	mustOk(t, "Consumer avro", res.Err)
 	if len(res.Results) == 0 {
 		t.Fatal("no avro messages consumed")
@@ -636,5 +646,67 @@ func TestPrepareAlertMessage(t *testing.T) {
 	var parsed map[string]any
 	if err := json.Unmarshal([]byte(msg), &parsed); err != nil {
 		t.Fatalf("generated alert message is invalid JSON: %v, content: %s", err, msg)
+	}
+}
+
+func TestFakeDeleteRecordsRejectsInvalidRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		partitions []int32
+		offset     int64
+	}{
+		{name: "negative offset", offset: -2},
+		{name: "missing partition", partitions: []int32{0, 99}, offset: 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const topic = "delete-validation"
+			s, _ := newFakeCluster(t, topic)
+			mustOk(t, "Produce", s.Produce(topic, "k", "v", 0, 10, nil, "").Err)
+
+			if res := s.DeleteRecords(topic, tc.partitions, tc.offset); res.Err == "" {
+				t.Error("invalid delete request reported success")
+			}
+			offs := s.GetTopicOffsets([]string{topic}, "test-group")
+			mustOk(t, "GetTopicOffsets", offs.Err)
+			if at := offsetAt(t, offsetMap(t, offs.Result, "start_map"), topic, 0); at != 0 {
+				t.Fatalf("invalid request advanced the valid partition's start offset to %d", at)
+			}
+		})
+	}
+}
+
+func TestFakeResetGroupOffsetsRejectsUnknownTopicBeforeCommit(t *testing.T) {
+	const topic, group = "reset-validation", "reset-test-group"
+	s, _ := newFakeCluster(t, topic)
+	mustOk(t, "Produce", s.Produce(topic, "k", "v", 0, 10, nil, "").Err)
+	mustOk(t, "initial reset", s.ResetGroupOffsets(group, []string{topic}, "absolute", 2).Err)
+
+	if res := s.ResetGroupOffsets(group, []string{topic, "missing-topic"}, "absolute", 7); res.Err == "" {
+		t.Error("reset for a missing topic reported success")
+	}
+	offs := s.GetTopicOffsets([]string{topic}, group)
+	mustOk(t, "GetTopicOffsets", offs.Err)
+	if at := offsetAt(t, offsetMap(t, offs.Result, "commit_map"), topic, 0); at != 2 {
+		t.Fatalf("invalid reset changed the committed offset to %d, want 2", at)
+	}
+}
+
+func TestFakeResetGroupOffsetsKeepsOtherGroupsRunning(t *testing.T) {
+	const topic = "reset-streams"
+	s, _ := newFakeCluster(t, topic)
+	t.Cleanup(s.CloseAllStreams)
+	mustOk(t, "Produce", s.Produce(topic, "k", "v", 0, 1, nil, "").Err)
+	mustOk(t, "Consume unrelated group", s.Consumer(topic, "g-one-shot", 1, 5, "", "read_uncommitted", false, false, 0, -1, "utf8").Err)
+	cached := s.oneShot
+	mustOk(t, "Start other stream", s.StartStreamConsumer("keep", topic, "g-keep", 1, 2, "", "read_uncommitted", false, false, 0, -1, "utf8").Err)
+	mustOk(t, "Start target stream", s.StartStreamConsumer("reset", topic, "g-reset", 1, 2, "", "read_uncommitted", false, false, 0, -1, "utf8").Err)
+	mustOk(t, "ResetGroupOffsets", s.ResetGroupOffsets("g-reset", []string{topic}, "end", 0).Err)
+
+	streams := s.GetStreamState().Result["streams"].([]any)
+	if len(streams) != 1 || streams[0].(map[string]any)["id"] != "keep" {
+		t.Errorf("streams after reset = %+v, want only the unrelated stream", streams)
+	}
+	if s.oneShot != cached {
+		t.Error("reset closed the cached consumer for an unrelated group")
 	}
 }

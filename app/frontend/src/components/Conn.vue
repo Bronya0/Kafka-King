@@ -217,7 +217,7 @@
             </n-text>
             <n-form-item v-if="currentNode.sasl_mechanism === 'AWS_MSK_IAM'"
                          :label="t('conn.sessionToken')" path="sasl_session_token">
-              <n-input v-model:value="currentNode.sasl_session_token"
+              <n-input v-model:value="currentNode.sasl_session_token" type="password"
                        :placeholder="t('conn.sessionTokenOptional')"/>
             </n-form-item>
             <n-text v-if="currentNode.sasl_mechanism === 'AWS_MSK_IAM'" depth="3" style="font-size: 12px">
@@ -275,7 +275,7 @@
               }}
             </n-button>
             <n-button @click="showEditDrawer = false">{{ t('common.cancel') }}</n-button>
-            <n-button type="primary" @click="saveNode">{{ t('common.save') }}</n-button>
+            <n-button type="primary" @click="saveNode" :loading="savingNode">{{ t('common.save') }}</n-button>
           </n-space>
         </template>
       </n-drawer-content>
@@ -288,14 +288,15 @@ import {computed, onMounted, ref} from 'vue'
 import {NButton, useMessage} from 'naive-ui'
 import {renderIcon} from "../utils/common";
 import {AddFilled, CloseFilled, FileDownloadOutlined, FileUploadOutlined, SearchOutlined} from "@vicons/material";
-import emitter, { setConnectName } from "../utils/eventBus";
+import emitter, { connectionSwitching, setConnectName } from "../utils/eventBus";
 import {SetConnect, TestClient} from "../../wailsjs/go/service/Service";
 import {
+  DeleteConnection,
   ExportConnects,
   GetConfig,
   ImportConnects,
   OpenFileDialog,
-  SaveConfig,
+  SaveConnection,
   SaveFileDialog
 } from "../../wailsjs/go/config/AppConfig";
 import {useI18n} from 'vue-i18n'
@@ -360,6 +361,7 @@ const currentNode = ref({
 const isEditing = ref(false)
 const spin_loading = ref(false)
 const test_connect_loading = ref(false)
+const savingNode = ref(false)
 const sasl_mechanism_options = [
   {
     label: 'PLAIN',
@@ -396,17 +398,24 @@ const saslPwdPlaceholder = computed(() => {
 
 const formRef = ref(null)
 
-onMounted(() => {
-  refreshNodeList()
-})
+const setConnections = (connects) => {
+  // 去掉没有名称的历史脏数据。
+  Nodes.value = (connects ?? []).filter(node => node?.name)
+}
 
 const refreshNodeList = async () => {
   spin_loading.value = true
-  const config = await GetConfig()
-  // 过滤缺失名称的历史记录。
-  Nodes.value = (config.connects ?? []).filter(node => node?.name)
-  spin_loading.value = false
+  try {
+    const config = await GetConfig()
+    setConnections(config.connects)
+  } catch (error) {
+    message.error(error?.message ?? String(error), {duration: 5000})
+  } finally {
+    spin_loading.value = false
+  }
 }
+
+onMounted(refreshNodeList)
 
 // 导出已保存的全部连接到 YAML 文件
 const exportConnects = async () => {
@@ -507,49 +516,54 @@ const addNewNode = async () => {
 
 // 保存
 const saveNode = async () => {
-  formRef.value?.validate(async (errors) => {
-    if (!errors) {
-
-      const config = await GetConfig()
-      // edit
-      if (isEditing.value) {
-        const index = Nodes.value.findIndex(node => node.id === currentNode.value.id)
-        if (index !== -1) {
-          Nodes.value[index] = {...currentNode.value}
-        }
-      } else {
-        // add
-        const newId = Math.max(...Nodes.value.map(node => node.id), 0) + 1
-        Nodes.value.push({...currentNode.value, id: newId})
-      }
-      console.log(config)
-
-      // 保存
-      config.connects = Nodes.value
-      await SaveConfig(config)
-      showEditDrawer.value = false
-
-      await refreshNodeList()
-      message.success(t('message.saveSuccess'))
-    } else {
-      message.error(t('message.mustFill'), {duration:  5000})
+  if (savingNode.value || spin_loading.value || !formRef.value) return
+  savingNode.value = true
+  try {
+    try {
+      await formRef.value.validate()
+    } catch {
+      message.error(t('message.mustFill'), {duration: 5000})
+      return
     }
-  })
+
+    const res = await SaveConnection({...currentNode.value}, isEditing.value)
+    if (res.err) {
+      message.error(t('message.saveErr') + '：' + res.err, {duration: 5000})
+      return
+    }
+    setConnections(res.result.connects)
+    showEditDrawer.value = false
+    message.success(t('message.saveSuccess'))
+  } catch (error) {
+    message.error(t('message.saveErr') + '：' + (error?.message ?? String(error)), {duration: 5000})
+  } finally {
+    savingNode.value = false
+  }
 }
 
 // 删除
 const deleteNode = async (id) => {
-  Nodes.value = Nodes.value.filter(node => node.id !== id)
-  const config = await GetConfig()
-  config.connects = Nodes.value
-  await SaveConfig(config)
-  await refreshNodeList()
-  message.success(t('common.deleteFinish'))
+  if (spin_loading.value || savingNode.value) return false
+  spin_loading.value = true
+  try {
+    const res = await DeleteConnection(id)
+    if (res.err) {
+      message.error(t('message.saveErr') + '：' + res.err, {duration: 5000})
+      return false
+    }
+    setConnections(res.result.connects)
+    message.success(t('common.deleteFinish'))
+    return true
+  } catch (error) {
+    message.error(t('message.saveErr') + '：' + (error?.message ?? String(error)), {duration: 5000})
+    return false
+  } finally {
+    spin_loading.value = false
+  }
 }
 
 // 测试连接
 const test_connect = async () => {
-  console.log(currentNode.value)
   formRef.value?.validate(async (errors) => {
     if (!errors) {
 
@@ -573,23 +587,23 @@ const test_connect = async () => {
 
 // 选择节点连接
 const selectNode = async (node) => {
-  // 这里实现切换菜单的逻辑
-  console.log('选中节点:', node)
-  spin_loading.value = true
+  if (spin_loading.value || savingNode.value || connectionSwitching.value) return
+  spin_loading.value = connectionSwitching.value = true
   try {
     const res = await SetConnect(node.name, node, false)
-    if (res.err !== "") {
-      message.error(t('message.connectErr') + "：" + res.err, {duration:  5000})
-    } else {
-      emitter.emit('menu_select', "node")
-      setConnectName(node.name)
-      emitter.emit('selectNode', node)
-      message.success(t('message.connectSuccess'))
+    if (res.err) {
+      message.error(t('message.connectErr') + "：" + res.err, {duration: 5000})
+      return
     }
-  } catch (e) {
-    message.error(e.message, {duration:  5000})
+    setConnectName(node.name)
+    emitter.emit('selectNode', node)
+    emitter.emit('menu_select', "node")
+    message.success(t('message.connectSuccess'))
+  } catch (error) {
+    message.error(error?.message ?? String(error), {duration: 5000})
+  } finally {
+    spin_loading.value = connectionSwitching.value = false
   }
-  spin_loading.value = false
 }
 
 // 文件选择

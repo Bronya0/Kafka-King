@@ -23,6 +23,8 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kadm"
@@ -93,32 +95,52 @@ func (k *Service) GetLogDirs() *types.ResultResp {
 // ListReassignments 查询正在进行的分区副本重分配。
 func (k *Service) ListReassignments(topics []string) *types.ResultResp {
 	result := &types.ResultResp{}
-	kac := k.adminClient()
-	if kac == nil {
+	_, client := k.clients()
+	if client == nil {
 		result.Err = common.PleaseSelectErr
 		return result
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	var s kadm.TopicsSet
-	for _, t := range topics {
-		s.Add(t)
-	}
-	resps, err := kac.ListPartitionReassignments(ctx, s)
+	// Only a null Topics array means "all" to Kafka. A topic entry with no
+	// partition IDs requests zero partitions, so filter the active list locally.
+	req := kmsg.NewPtrListPartitionReassignmentsRequest()
+	req.TimeoutMillis = 15000
+	resp, err := req.RequestWith(ctx, client)
 	if err != nil {
 		result.Err = "ListPartitionReassignments Error：" + err.Error()
 		return result
 	}
+	if resp == nil {
+		result.Err = "unexpected ListPartitionReassignments response type"
+		return result
+	}
+	if resp.ErrorCode != 0 {
+		result.Err = "ListPartitionReassignments Error：" + kerrString(resp.ErrorCode, resp.ErrorMessage)
+		return result
+	}
+
+	filter := make(map[string]struct{}, len(topics))
+	for _, t := range topics {
+		filter[t] = struct{}{}
+	}
 	reassigning := make([]any, 0)
-	for _, r := range resps.Sorted() {
-		reassigning = append(reassigning, map[string]any{
-			"topic":     r.Topic,
-			"partition": r.Partition,
-			"replicas":  r.Replicas,
-			"adding":    r.AddingReplicas,
-			"removing":  r.RemovingReplicas,
-		})
+	sort.Slice(resp.Topics, func(i, j int) bool { return resp.Topics[i].Topic < resp.Topics[j].Topic })
+	for _, t := range resp.Topics {
+		if _, ok := filter[t.Topic]; len(filter) > 0 && !ok {
+			continue
+		}
+		sort.Slice(t.Partitions, func(i, j int) bool { return t.Partitions[i].Partition < t.Partitions[j].Partition })
+		for _, p := range t.Partitions {
+			reassigning = append(reassigning, map[string]any{
+				"topic":     t.Topic,
+				"partition": p.Partition,
+				"replicas":  p.Replicas,
+				"adding":    p.AddingReplicas,
+				"removing":  p.RemovingReplicas,
+			})
+		}
 	}
 	result.Result = map[string]any{"reassignments": reassigning}
 	return result
@@ -128,8 +150,8 @@ func (k *Service) ListReassignments(topics []string) *types.ResultResp {
 // assignments 形如 {"0":[1,2], "1":[2,3]}；replicas 为 null/空表示取消该分区的进行中重分配。
 func (k *Service) AlterPartitionReassignments(topic string, assignments map[string][]int32) *types.ResultResp {
 	result := &types.ResultResp{}
-	kac := k.adminClient()
-	if kac == nil {
+	_, client := k.clients()
+	if client == nil {
 		result.Err = common.PleaseSelectErr
 		return result
 	}
@@ -146,12 +168,19 @@ func (k *Service) AlterPartitionReassignments(topic string, assignments map[stri
 	req.TimeoutMillis = 30000
 	rt := kmsg.NewAlterPartitionAssignmentsRequestTopic()
 	rt.Topic = topic
+	seenPartitions := make(map[int32]struct{}, len(assignments))
 	for p, replicas := range assignments {
-		partition := int32(0)
-		if _, err := fmt.Sscanf(p, "%d", &partition); err != nil {
+		id, err := strconv.ParseUint(p, 10, 31)
+		if err != nil {
 			result.Err = fmt.Sprintf("invalid partition key %q", p)
 			return result
 		}
+		partition := int32(id)
+		if _, exists := seenPartitions[partition]; exists {
+			result.Err = fmt.Sprintf("duplicate assignment for partition %d", partition)
+			return result
+		}
+		seenPartitions[partition] = struct{}{}
 		rp := kmsg.NewAlterPartitionAssignmentsRequestTopicPartition()
 		rp.Partition = partition
 		if len(replicas) > 0 {
@@ -166,18 +195,12 @@ func (k *Service) AlterPartitionReassignments(topic string, assignments map[stri
 
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
-	_, client := k.clients()
-	if client == nil {
-		result.Err = common.PleaseSelectErr
-		return result
-	}
-	resp, err := client.Request(ctx, req)
+	rres, err := req.RequestWith(ctx, client)
 	if err != nil {
 		result.Err = "AlterPartitionReassignments Error：" + err.Error()
 		return result
 	}
-	rres, ok := resp.(*kmsg.AlterPartitionAssignmentsResponse)
-	if !ok {
+	if rres == nil {
 		result.Err = "unexpected response type"
 		return result
 	}
@@ -185,13 +208,15 @@ func (k *Service) AlterPartitionReassignments(topic string, assignments map[stri
 		result.Err = fmt.Sprintf("AlterPartitionReassignments Error: %s", kerrString(rres.ErrorCode, rres.ErrorMessage))
 		return result
 	}
+	var failures []string
 	for _, t := range rres.Topics {
 		for _, p := range t.Partitions {
 			if p.ErrorCode != 0 {
-				result.Err = fmt.Sprintf("topic %s partition %d: %s", t.Topic, p.Partition, kerrString(p.ErrorCode, p.ErrorMessage))
+				failures = append(failures, fmt.Sprintf("topic %s partition %d: %s", t.Topic, p.Partition, kerrString(p.ErrorCode, p.ErrorMessage)))
 			}
 		}
 	}
+	result.Err = strings.Join(failures, "; ")
 	return result
 }
 
@@ -230,9 +255,14 @@ func (k *Service) GetQuotas() *types.ResultsResp {
 		for _, v := range q.Values {
 			values[v.Key] = v.Value
 		}
+		entity := make(map[string]*string, len(q.Entity))
+		for _, part := range q.Entity {
+			entity[part.Type] = part.Name
+		}
 		result.Results = append(result.Results, map[string]any{
-			"entity": q.Entity.String(),
-			"values": values,
+			"entity":            q.Entity.String(),
+			"entity_components": entity,
+			"values":            values,
 		})
 	}
 	return result
@@ -242,14 +272,24 @@ func (k *Service) GetQuotas() *types.ResultsResp {
 // entityType: user / client-id / ip；entityName 为空表示默认实体；
 // ops: [{"key":"producer_byte_rate","value":102400,"remove":false}, ...]
 func (k *Service) AlterQuota(entityType string, entityName string, ops []map[string]any) *types.ResultResp {
+	var name *string
+	if entityName != "" {
+		name = &entityName
+	}
+	return k.AlterQuotaEntity(map[string]*string{entityType: name}, ops)
+}
+
+// AlterQuotaEntity changes a complete Kafka quota identity. A nil component name
+// refers to the default for its type, and is distinct from a named component.
+func (k *Service) AlterQuotaEntity(entity map[string]*string, ops []map[string]any) *types.ResultResp {
 	result := &types.ResultResp{}
 	kac := k.adminClient()
 	if kac == nil {
 		result.Err = common.PleaseSelectErr
 		return result
 	}
-	if entityType == "" {
-		result.Err = "entity type is required"
+	if len(entity) == 0 {
+		result.Err = "quota entity is required"
 		return result
 	}
 	if len(ops) == 0 {
@@ -258,14 +298,14 @@ func (k *Service) AlterQuota(entityType string, entityName string, ops []map[str
 	}
 
 	entry := kadm.AlterClientQuotaEntry{}
-	name := entityName
-	var namePtr *string
-	if name != "" {
-		namePtr = &name
+	for typ, name := range entity {
+		if typ == "" {
+			result.Err = "entity type is required"
+			return result
+		}
+		entry.Entity = append(entry.Entity, kadm.ClientQuotaEntityComponent{Type: typ, Name: name})
 	}
-	entry.Entity = kadm.ClientQuotaEntity{
-		{Type: entityType, Name: namePtr},
-	}
+	sort.Slice(entry.Entity, func(i, j int) bool { return entry.Entity[i].Type < entry.Entity[j].Type })
 	for _, op := range ops {
 		key, _ := op["key"].(string)
 		if key == "" {
@@ -273,9 +313,15 @@ func (k *Service) AlterQuota(entityType string, entityName string, ops []map[str
 			return result
 		}
 		ao := kadm.AlterClientQuotaOp{Key: key}
-		if remove, ok := op["remove"].(bool); ok && remove {
-			ao.Remove = true
-		} else {
+		if raw, exists := op["remove"]; exists {
+			remove, ok := raw.(bool)
+			if !ok {
+				result.Err = fmt.Sprintf("invalid quota remove flag for %s", key)
+				return result
+			}
+			ao.Remove = remove
+		}
+		if !ao.Remove {
 			var val float64
 			switch v := op["value"].(type) {
 			case float64:
@@ -302,7 +348,10 @@ func (k *Service) AlterQuota(entityType string, entityName string, ops []map[str
 	}
 	for _, a := range altered {
 		if a.Err != nil {
-			result.Err = fmt.Sprintf("alter quota failed: %v", a.Err)
+			result.Err = fmt.Sprintf("alter quota %s failed: %v", entry.Entity, a.Err)
+			if a.ErrMessage != "" {
+				result.Err += " (" + a.ErrMessage + ")"
+			}
 			return result
 		}
 	}

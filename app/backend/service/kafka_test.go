@@ -233,7 +233,7 @@ func TestConsume(t *testing.T) {
 		"tls_ca_file":       "", "sasl": "disable", "sasl_mechanism": "PLAIN", "sasl_user": "", "sasl_pwd": "", "kerberos_user_keytab": "", "kerberos_krb5_conf": "", "Kerberos_user": "", "Kerberos_realm": "", "kerberos_service_name": "",
 	}, false)
 
-	res := s.Consumer("1", "__kafka_king_auto_generate__", 5, 1000, "", "read_committed", false, true, 1746879189000, 0, "none")
+	res := s.Consumer("1", "__kafka_king_auto_generate__", 5, 1000, "", "read_committed", false, true, 1746879189000, -1, "none")
 	fmt.Printf("%+v", res)
 }
 func TestAcls(t *testing.T) {

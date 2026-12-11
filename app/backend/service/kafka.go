@@ -21,19 +21,23 @@ import (
 	"app/backend/common"
 	"app/backend/types"
 	"app/backend/utils/compress"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net"
 	"os"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-resty/resty/v2"
 	"github.com/twmb/franz-go/pkg/kerr"
@@ -69,17 +73,20 @@ type Service struct {
 	oneShotMu        sync.Mutex    // 串行化单次消费：kgo 禁止对同一 client 并发 PollRecords
 	mutex            sync.Mutex
 	topics           []any
+	topicsVersion    uint64 // 每次失效递增，防止正在查询的旧数据回填缓存
 	groups           []any
 	sshTunnel        *sshTunnel // 新增：存储 SSH 隧道
 	streams          map[string]*StreamInstance
 	// Streaming
-	appCtx context.Context // Wails 运行时 context，用于 EventsEmit
+	appCtx    context.Context   // Wails 运行时 context，用于 EventsEmit
+	eventHook func(string, any) // 测试在启动流之前设置，用于接收事件
 
 	// Schema Registry
-	srMu     sync.Mutex
-	srClient *sr.Client
-	srCodecs map[int]string // schemaID -> schema 全文缓存
-	srURL    string
+	srAttempt *srConnectAttempt // protected by srMu
+	srMu      sync.Mutex
+	srClient  *sr.Client
+	srCodecs  map[int]string // schemaID -> schema 全文缓存
+	srURL     string
 }
 
 // StreamState 兼容保留的结构体（旧版单流状态）
@@ -92,8 +99,9 @@ type StreamState struct {
 // oneShotCache 缓存单次消费的 client，避免每次消费都重新加入消费组。
 // key 包含全部会影响 client 配置的参数，任一变化即重建。
 type oneShotCache struct {
-	key    string
-	client *kgo.Client
+	key     string
+	client  *kgo.Client
+	pending []*kgo.Record // unread records from the last poll; guarded by oneShotMu
 }
 
 func (k *Service) ptr(s string) *string {
@@ -132,11 +140,14 @@ func (k *Service) Close(_ context.Context) bool {
 		k.oneShot.client.Close()
 		k.oneShot = nil
 	}
-	k.stopAllStreamsLocked()
+	k.stopStreamsLocked("")
 	if k.sshTunnel != nil {
 		_ = k.sshTunnel.client.Close()
 		k.sshTunnel = nil
 	}
+	k.client, k.kac, k.config = nil, nil, nil
+	k.connectName, k.bootstrapServers = "", nil
+	k.clearCacheLocked()
 	k.ClearSchemaRegistry()
 	fmt.Println("连接已关闭")
 	return false
@@ -144,14 +155,40 @@ func (k *Service) Close(_ context.Context) bool {
 
 // SSH 隧道配置
 type sshTunnel struct {
-	client   *ssh.Client
-	dialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+	client *ssh.Client
+}
+
+const brokerDialTimeout = 10 * time.Second
+
+// dialBroker uses the SSH channel as the transport. If TLS is enabled, broker
+// certificate verification still uses the broker address, not the SSH host.
+func (t *sshTunnel) dialBroker(tlsConfig *tls.Config) func(context.Context, string, string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		ctx, cancel := context.WithTimeout(ctx, brokerDialTimeout)
+		defer cancel()
+		conn, err := t.client.DialContext(ctx, network, addr)
+		if err != nil || tlsConfig == nil {
+			return conn, err
+		}
+		cfg := tlsConfig.Clone()
+		if cfg.ServerName == "" {
+			cfg.ServerName, _, err = net.SplitHostPort(addr)
+			if err != nil {
+				_ = conn.Close()
+				return nil, err
+			}
+		}
+		secured := tls.Client(conn, cfg)
+		if err := secured.HandshakeContext(ctx); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		return secured, nil
+	}
 }
 
 // setupSSHTunnel 建立 SSH 隧道
-// 返回 SSH 客户端和一个 Dial 函数，该函数通过 SSH 隧道连接到任意目标地址。
-// 配合 kgo.Dialer 使用，可使所有 Kafka broker 连接（包括元数据发现的新 broker）
-// 都通过跳板机路由，解决仅第一个 bootstrap server 走隧道的问题。
+// 为所有 Kafka broker（包括通过元数据发现的 broker）建立可复用的 SSH 传输。
 func (k *Service) setupSSHTunnel(conn map[string]any) (*sshTunnel, error) {
 	useSSH, ok := conn["use_ssh"].(string)
 	if !ok || useSSH != "enable" {
@@ -165,6 +202,9 @@ func (k *Service) setupSSHTunnel(conn map[string]any) (*sshTunnel, error) {
 	sshPortF, ok := conn["ssh_port"].(float64)
 	if !ok {
 		sshPortF = 22
+	}
+	if sshPortF < 1 || sshPortF > 65535 || math.Trunc(sshPortF) != sshPortF {
+		return nil, errors.New("SSH port must be an integer between 1 and 65535")
 	}
 	sshPort := int(sshPortF)
 
@@ -198,24 +238,30 @@ func (k *Service) setupSSHTunnel(conn map[string]any) (*sshTunnel, error) {
 		User:            sshUser,
 		Auth:            authMethods,
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(), // WARNING: 仅用于开发环境
-		Timeout:         10 * time.Second,
 	}
 
-	// 连接 SSH 服务器
-	sshClient, err := ssh.Dial("tcp", fmt.Sprintf("%s:%d", sshHost, sshPort), sshConfig)
+	addr := net.JoinHostPort(sshHost, fmt.Sprint(sshPort))
+	// ssh.Dial's Timeout only bounds TCP connect, not the SSH handshake.
+	deadline := time.Now().Add(brokerDialTimeout)
+	dialer := net.Dialer{Deadline: deadline}
+	raw, err := dialer.Dial("tcp", addr)
 	if err != nil {
-		return nil, fmt.Errorf("failed to dial SSH server: %v", err)
+		return nil, fmt.Errorf("failed to dial SSH server: %w", err)
 	}
-
-	// 通过 SSH 隧道 Dial 任意目标地址
-	dialFunc := func(ctx context.Context, network, addr string) (net.Conn, error) {
-		return sshClient.Dial(network, addr)
+	if err := raw.SetDeadline(deadline); err != nil {
+		_ = raw.Close()
+		return nil, fmt.Errorf("set SSH handshake deadline: %w", err)
 	}
-
-	return &sshTunnel{
-		client:   sshClient,
-		dialFunc: dialFunc,
-	}, nil
+	sshConn, channels, requests, err := ssh.NewClientConn(raw, addr, sshConfig)
+	if err != nil {
+		_ = raw.Close()
+		return nil, fmt.Errorf("SSH handshake failed: %w", err)
+	}
+	if err := raw.SetDeadline(time.Time{}); err != nil {
+		_ = sshConn.Close()
+		return nil, fmt.Errorf("clear SSH handshake deadline: %w", err)
+	}
+	return &sshTunnel{client: ssh.NewClient(sshConn, channels, requests)}, nil
 }
 
 func (k *Service) SetConnect(connectName string, conn map[string]any, isTest bool) *types.ResultResp {
@@ -224,38 +270,30 @@ func (k *Service) SetConnect(connectName string, conn map[string]any, isTest boo
 	result := &types.ResultResp{}
 
 	var config []kgo.Opt
-	var sshTunnel *sshTunnel // 此处为本次连接尝试创建的隧道
-	var err error
+	var brokerTLS *tls.Config
 
 	connCopy := make(map[string]any)
 	for k, v := range conn {
 		connCopy[k] = v
 	}
 
-	// 尝试建立 SSH 隧道
-	sshTunnel, err = k.setupSSHTunnel(connCopy)
-	if err != nil {
-		result.Err = fmt.Sprintf("SSH tunnel setup failed: %v", err)
-		return result
-	}
-	if sshTunnel != nil {
-		// 使用 kgo.Dialer 将所有 Kafka broker 连接路由到 SSH 隧道，
-		// 包括元数据发现的其他 broker，不再需要替换 bootstrap_servers
-		config = append(config, kgo.Dialer(sshTunnel.dialFunc))
-	}
-
 	// TLS配置
 	if connCopy["tls"] == "enable" {
-		tlsConfig := &tls.Config{
+		brokerTLS = &tls.Config{
 			InsecureSkipVerify: connCopy["skipTLSVerify"] == "true", // 开发环境可以设置为true
 		}
-		if certFile, keyFile := mapStr(connCopy, "tls_cert_file"), mapStr(connCopy, "tls_key_file"); certFile != "" && keyFile != "" {
+		certFile, keyFile := mapStr(connCopy, "tls_cert_file"), mapStr(connCopy, "tls_key_file")
+		if (certFile == "") != (keyFile == "") {
+			result.Err = "TLS client certificate and key must both be provided"
+			return result
+		}
+		if certFile != "" {
 			cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 			if err != nil {
 				result.Err = fmt.Sprintf("loading x509 key pair failed: %v", err)
 				return result
 			}
-			tlsConfig.Certificates = []tls.Certificate{cert}
+			brokerTLS.Certificates = []tls.Certificate{cert}
 		}
 		if caFile := mapStr(connCopy, "tls_ca_file"); caFile != "" {
 			caCert, err := os.ReadFile(caFile)
@@ -264,10 +302,12 @@ func (k *Service) SetConnect(connectName string, conn map[string]any, isTest boo
 				return result
 			}
 			caCertPool := x509.NewCertPool()
-			caCertPool.AppendCertsFromPEM(caCert)
-			tlsConfig.RootCAs = caCertPool
+			if !caCertPool.AppendCertsFromPEM(caCert) {
+				result.Err = "TLS CA file contains no valid PEM certificates"
+				return result
+			}
+			brokerTLS.RootCAs = caCertPool
 		}
-		config = append(config, kgo.DialTLSConfig(tlsConfig))
 	}
 	// SASL配置
 	if connCopy["sasl"] == "enable" {
@@ -352,12 +392,25 @@ func (k *Service) SetConnect(connectName string, conn map[string]any, isTest boo
 		kgo.ProducerBatchCompression(kgo.NoCompression()),
 	)
 
+	tunnel, err := k.setupSSHTunnel(connCopy)
+	if err != nil {
+		result.Err = fmt.Sprintf("SSH tunnel setup failed: %v", err)
+		return result
+	}
+	defer func() {
+		if tunnel != nil {
+			_ = tunnel.client.Close()
+		}
+	}()
+	if tunnel != nil {
+		// franz-go does not allow DialTLSConfig and Dialer together.
+		config = append(config, kgo.Dialer(tunnel.dialBroker(brokerTLS)))
+	} else if brokerTLS != nil {
+		config = append(config, kgo.DialTLSConfig(brokerTLS))
+	}
+
 	cl, err := kgo.NewClient(config...)
 	if err != nil {
-		// FIX: 如果客户端创建失败，确保关闭此次调用创建的隧道
-		if sshTunnel != nil {
-			_ = sshTunnel.client.Close()
-		}
 		result.Err = "NewClient Error：" + err.Error()
 		return result
 	}
@@ -365,22 +418,17 @@ func (k *Service) SetConnect(connectName string, conn map[string]any, isTest boo
 	admin := kadm.NewClient(cl)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	topics, err := admin.ListTopics(ctx)
+	topics, err := listTopicRows(ctx, cl)
 	if err != nil {
-		// FIX: 如果连接测试失败，确保关闭客户端和隧道
 		log.Println("连接集群失败", err)
 		result.Err = "ListTopics Error：" + err.Error()
 		admin.Close()
-		cl.Close()
-		if sshTunnel != nil {
-			_ = sshTunnel.client.Close()
-		}
 		return result
 	}
 
 	if !isTest {
 		// 正式切换：先关闭所有旧资源（当前持有 mutex）
-		k.stopAllStreamsLocked()
+		k.stopStreamsLocked("")
 		if k.client != nil {
 			k.client.Close()
 		}
@@ -401,16 +449,13 @@ func (k *Service) SetConnect(connectName string, conn map[string]any, isTest boo
 		k.client = cl
 		k.config = config
 		k.bootstrapServers = bootstrapServers
-		k.sshTunnel = sshTunnel // 存储新的隧道，可能为 nil
+		k.sshTunnel = tunnel
+		tunnel = nil // ownership moved to the active connection
 		k.clearCacheLocked()
-		k.topics = k.buildTopicsResp(topics)
+		k.topics = topics
 	} else {
 		// 测试连接：完成后关闭所有本次创建的资源
 		admin.Close()
-		cl.Close()
-		if sshTunnel != nil {
-			_ = sshTunnel.client.Close()
-		}
 	}
 
 	return result
@@ -435,16 +480,19 @@ func (k *Service) adminClient() *kadm.Client {
 	return kac
 }
 
-// clearCache 清空 topic/group 缓存（调用方不持锁）。
-func (k *Service) clearCache() {
+// clearCache 仅清空发起操作的连接的缓存（调用方不持锁）。
+func (k *Service) clearCache(kac *kadm.Client) {
 	k.mutex.Lock()
 	defer k.mutex.Unlock()
-	k.clearCacheLocked()
+	if k.kac == kac {
+		k.clearCacheLocked()
+	}
 }
 
 // clearCacheLocked 清空缓存，要求调用方已持有 k.mutex。
 func (k *Service) clearCacheLocked() {
 	k.topics = nil
+	k.topicsVersion++
 	k.groups = nil
 }
 
@@ -528,24 +576,37 @@ func (k *Service) GetBrokerConfig(brokerID int32) *types.ResultsResp {
 	return result
 }
 
-func (k *Service) buildTopicsResp(topics kadm.TopicDetails) []any {
-	// FIX: 对 map 进行排序以保证输出顺序稳定
-	topicNames := make([]string, 0, len(topics))
-	for name := range topics {
-		topicNames = append(topicNames, name)
+func listTopicRows(ctx context.Context, client *kgo.Client) ([]any, error) {
+	// kadm.ListTopics 还会读 franz-go 的元数据缓存，写入后可能立即取到旧数据。
+	metadata, err := kmsg.NewPtrMetadataRequest().RequestWith(ctx, client)
+	if err != nil {
+		return nil, err
 	}
-	sort.Strings(topicNames)
+	topics := make([]kmsg.MetadataResponseTopic, 0, len(metadata.Topics))
+	for _, topic := range metadata.Topics {
+		switch err := kerr.ErrorForCode(topic.ErrorCode); err {
+		case kerr.TopicAuthorizationFailed, kerr.ClusterAuthorizationFailed:
+			return nil, err
+		}
+		if topic.Topic != nil && !topic.IsInternal {
+			topics = append(topics, topic)
+		}
+	}
+	sort.Slice(topics, func(i, j int) bool { return *topics[i].Topic < *topics[j].Topic })
 
-	result := make([]any, 0, len(topicNames))
-	for _, topicName := range topicNames {
-		topicDetail := topics[topicName]
+	result := make([]any, 0, len(topics))
+	for _, topic := range topics {
 		partitionErrs := ""
+		replicationFactor := 0
 		var partitions []any
-		for _, partition := range topicDetail.Partitions {
+		for _, partition := range topic.Partitions {
 			errMsg := ""
-			if partition.Err != nil {
-				errMsg = partition.Err.Error()
+			if err := kerr.ErrorForCode(partition.ErrorCode); err != nil {
+				errMsg = err.Error()
 				partitionErrs += fmt.Sprintf("partition %d: %s\n", partition.Partition, errMsg)
+			}
+			if partition.Partition == 0 {
+				replicationFactor = len(partition.Replicas)
 			}
 			partitions = append(partitions, map[string]any{
 				"partition":       partition.Partition,
@@ -557,54 +618,53 @@ func (k *Service) buildTopicsResp(topics kadm.TopicDetails) []any {
 				"OfflineReplicas": partition.OfflineReplicas,
 			})
 		}
-		if topicDetail.Err != nil {
-			partitionErrs = topicDetail.Err.Error() + "\n" + partitionErrs
-		}
-		replicationFactor := 0
-		if len(topicDetail.Partitions) > 0 {
-			replicationFactor = len(topicDetail.Partitions[0].Replicas)
+		if err := kerr.ErrorForCode(topic.ErrorCode); err != nil {
+			partitionErrs = err.Error() + "\n" + partitionErrs
 		}
 		result = append(result, map[string]any{
-			"ID":                 topicDetail.ID,
-			"topic":              topicName,
-			"partition_count":    len(topicDetail.Partitions),
+			"ID":                 kadm.TopicID(topic.TopicID),
+			"topic":              *topic.Topic,
+			"partition_count":    len(topic.Partitions),
 			"replication_factor": replicationFactor,
-			"IsInternal":         topicDetail.IsInternal,
+			"IsInternal":         topic.IsInternal,
 			"Err":                partitionErrs,
 			"partitions":         partitions,
 		})
 	}
-	return result
+	return result, nil
 }
 
 // GetTopics 获取主题信息
 func (k *Service) GetTopics(noCache bool) *types.ResultsResp {
 	result := &types.ResultsResp{Results: make([]any, 0)}
-	kac := k.adminClient()
-	if kac == nil {
+	k.mutex.Lock()
+	client, cached, version := k.client, k.topics, k.topicsVersion
+	k.mutex.Unlock()
+	if client == nil {
 		result.Err = common.PleaseSelectErr
 		return result
 	}
-
-	k.mutex.Lock()
-	cached := k.topics
-	k.mutex.Unlock()
 	if !noCache && len(cached) > 0 {
 		result.Results = cached
 		return result
 	}
 
-	ctx := context.Background()
-	topics, err := kac.ListTopics(ctx)
+	topics, err := listTopicRows(context.Background(), client)
 	if err != nil {
-		result.Err = fmt.Sprintf("ListTopics Error：%v", err.Error())
+		result.Err = "ListTopics Error：" + err.Error()
 		return result
 	}
-	result.Results = k.buildTopicsResp(topics)
 
 	k.mutex.Lock()
-	k.topics = result.Results
-	k.mutex.Unlock()
+	defer k.mutex.Unlock()
+	if k.client != client {
+		result.Err = "Kafka connection changed; reload topics"
+		return result
+	}
+	if k.topicsVersion == version {
+		k.topics = topics
+	}
+	result.Results = topics
 	return result
 }
 
@@ -616,19 +676,28 @@ func (k *Service) GetTopicConfig(topic string) *types.ResultsResp {
 		result.Err = common.PleaseSelectErr
 		return result
 	}
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
 
 	res, err := kac.DescribeTopicConfigs(ctx, topic)
 	if err != nil {
 		result.Err = err.Error()
 		return result
 	}
-	if len(res) == 0 {
-		result.Err = "No configurations found for the given topic"
+	resource, err := res.On(topic, nil)
+	if err != nil {
+		result.Err = fmt.Sprintf("Config for %s: %v", topic, err)
+		return result
+	}
+	if resource.Err != nil {
+		result.Err = fmt.Sprintf("Config for %s: %v", topic, resource.Err)
+		if resource.ErrMessage != "" {
+			result.Err += " (" + resource.ErrMessage + ")"
+		}
 		return result
 	}
 
-	cfg := res[0].Configs
+	cfg := resource.Configs
 	sort.Slice(cfg, func(i, j int) bool {
 		return cfg[i].Key < cfg[j].Key
 	})
@@ -654,24 +723,34 @@ func (k *Service) GetTopicOffsets(topics []string, groupID string) *types.Result
 		return result
 	}
 
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
 	startOffsets, err := kac.ListStartOffsets(ctx, topics...)
+	if err == nil {
+		err = startOffsets.Error()
+	}
 	if err != nil {
 		result.Err = "ListStartOffsets Error：" + err.Error()
 		return result
 	}
 
 	endOffsets, err := kac.ListEndOffsets(ctx, topics...)
+	if err == nil {
+		err = endOffsets.Error()
+	}
 	if err != nil {
 		result.Err = "ListEndOffsets Error：" + err.Error()
 		return result
 	}
 
-	//读取offset。group 不存在等情况不阻塞 start/end 的展示
-	committedOffsets, err := kac.FetchOffsetsForTopics(ctx, groupID, topics...)
-	if err != nil {
-		log.Printf("FetchOffsetsForTopics %s failed: %v", groupID, err)
-		committedOffsets = kadm.OffsetResponses{}
+	// An absent group has no commits; permission and broker errors are not absence.
+	var committedOffsets kadm.OffsetResponses
+	if groupID != "" {
+		committedOffsets, err = kac.FetchOffsetsForTopics(ctx, groupID, topics...)
+		if err != nil && !errors.Is(err, kerr.GroupIDNotFound) {
+			result.Err = "FetchOffsetsForTopics Error：" + err.Error()
+			return result
+		}
 	}
 
 	// {"topicname":{"0":{"Topic":"1","Partition":0,"At":100,"LeaderEpoch":0,"Metadata":""},"1":。。。
@@ -791,7 +870,8 @@ func (k *Service) CreateTopics(topics []string, numPartitions, replicationFactor
 		return result
 	}
 
-	k.clearCache()
+	// 操作可能部分成功（或响应丢失），无论是否报错都在返回前失效缓存。
+	defer k.clearCache(kac)
 
 	// 转换为 map[string]*string
 	pointerMap := make(map[string]*string)
@@ -823,7 +903,7 @@ func (k *Service) DeleteTopic(topics []string) *types.ResultResp {
 		return result
 	}
 
-	k.clearCache()
+	defer k.clearCache(kac)
 
 	ctx := context.Background()
 	for _, topic := range topics {
@@ -849,7 +929,7 @@ func (k *Service) DeleteGroup(group string) *types.ResultResp {
 		return result
 	}
 
-	k.clearCache()
+	k.clearCache(kac)
 
 	ctx := context.Background()
 	resp, err := kac.DeleteGroup(ctx, group)
@@ -873,7 +953,7 @@ func (k *Service) CreatePartitions(topics []string, count int) *types.ResultResp
 		return result
 	}
 
-	k.clearCache()
+	defer k.clearCache(kac)
 
 	ctx := context.Background()
 	for _, topic := range topics {
@@ -964,6 +1044,15 @@ func (k *Service) Produce(topic string, key, value string, partition, num int, h
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
+	if num < 1 {
+		result.Err = "message count must be positive"
+		return result
+	}
+	if partition > math.MaxInt32 {
+		result.Err = "partition is out of range"
+		return result
+	}
+
 	st := time.Now()
 	headers2 := make([]kgo.RecordHeader, len(headers))
 	for i := 0; i < len(headers); i++ {
@@ -990,13 +1079,17 @@ func (k *Service) Produce(topic string, key, value string, partition, num int, h
 		result.Err = "Failed to compress data: " + err.Error()
 		return result
 	}
+	var keyBytes []byte
+	if key != "" {
+		keyBytes = []byte(key)
+	}
 	var records []*kgo.Record
 	for i := 0; i < num; i++ {
 		// partition < 0 表示自动分配（按 key hash 或轮询）；>= 0 时 kgo 直接使用指定分区
 		rec := &kgo.Record{
 			Topic:     topic,
 			Value:     data,
-			Key:       []byte(key),
+			Key:       keyBytes,
 			Headers:   headers2,
 			Partition: -1,
 		}
@@ -1014,9 +1107,8 @@ func (k *Service) Produce(topic string, key, value string, partition, num int, h
 	return result
 }
 
-// ReproduceMessages 将消费到的消息回放到目标 topic。
-// rows 来自 Consumer/流式消费的输出（Key、Value、Headers 等）；
-// Headers 为 JSON 字符串形式 {"k":"v"}。
+// ReproduceMessages 将表格中显示的 Key/Value 和原始 Headers 回放到目标 topic。
+// 在发送任何一条消息前，先验证所有行。
 func (k *Service) ReproduceMessages(targetTopic string, rows []any) *types.ResultResp {
 	result := &types.ResultResp{}
 	_, client := k.clients()
@@ -1037,32 +1129,34 @@ func (k *Service) ReproduceMessages(targetTopic string, rows []any) *types.Resul
 	defer cancel()
 
 	records := make([]*kgo.Record, 0, len(rows))
-	for _, r := range rows {
+	for i, r := range rows {
 		m, ok := r.(map[string]any)
-		if !ok {
-			continue
+		key, keyOK := m["Key"].(string)
+		value, valueOK := m["Value"].(string)
+		if !ok || !keyOK || !valueOK {
+			result.Err = fmt.Sprintf("Invalid message at row %d: Key and Value must be strings", i+1)
+			return result
 		}
-		key, _ := m["Key"].(string)
-		value, _ := m["Value"].(string)
 		rec := &kgo.Record{
 			Topic:     targetTopic,
 			Key:       []byte(key),
 			Value:     []byte(value),
 			Partition: -1,
 		}
-		if hs, ok := m["Headers"].(string); ok && hs != "" {
-			var hm map[string]string
-			if err := json.Unmarshal([]byte(hs), &hm); err == nil {
-				for hk, hv := range hm {
-					rec.Headers = append(rec.Headers, kgo.RecordHeader{Key: hk, Value: []byte(hv)})
-				}
+		if raw, exists := m["Headers"]; exists {
+			hs, ok := raw.(string)
+			if !ok {
+				result.Err = fmt.Sprintf("Invalid message at row %d: Headers must be a string", i+1)
+				return result
+			}
+			var err error
+			rec.Headers, err = parseMessageHeaders(hs)
+			if err != nil {
+				result.Err = fmt.Sprintf("Invalid headers at row %d: %v", i+1, err)
+				return result
 			}
 		}
 		records = append(records, rec)
-	}
-	if len(records) == 0 {
-		result.Err = "no valid messages to reproduce"
-		return result
 	}
 	res := client.ProduceSync(ctx, records...)
 	if err := res.FirstErr(); err != nil {
@@ -1074,23 +1168,26 @@ func (k *Service) ReproduceMessages(targetTopic string, rows []any) *types.Resul
 }
 
 // Consumer 消费消息（单次拉取）。
-// startOffset > 0 时按该 offset 起始（对所有分区生效），优先级高于 isLatest/startTimestamp。
+// startOffset >= 0 时从该 offset 开始，覆盖首次分配时的提交位置；-1 表示未指定。
 // 说明：client 缓存的 key 包含全部影响行为的参数；相同 key 复用 client 可以继续上次的进度，
 // 与流式消费的 client 完全隔离，避免并发 PollRecords。
 func (k *Service) Consumer(topic string, group string, num, timeout int, decompress string, isolationLevel string, isCommit, isLatest bool, startTimestamp int, startOffset int64, decode string) *types.ResultsResp {
 	result := &types.ResultsResp{Results: make([]any, 0)}
-	if k.adminClient() == nil {
+	_, connectedClient := k.clients()
+	if connectedClient == nil {
 		result.Err = common.PleaseSelectErr
 		return result
 	}
 	st := time.Now()
+	if num <= 0 || timeout <= 0 || time.Duration(timeout) > math.MaxInt64/time.Second {
+		result.Err = "message count and a valid poll timeout are required"
+		return result
+	}
 	if topic == "" {
 		result.Err = "topic is required"
 		return result
 	}
-	if group == "__kafka_king_auto_generate__" {
-		group = ""
-	}
+	group = normalizeConsumerGroup(group)
 
 	// 缓存 key：任何影响 client 配置的参数都参与
 	resetKey := fmt.Sprintf("%d|%d|%d", startTimestamp, bool2int(isLatest), startOffset)
@@ -1101,84 +1198,77 @@ func (k *Service) Consumer(topic string, group string, num, timeout int, decompr
 	k.oneShotMu.Lock()
 	defer k.oneShotMu.Unlock()
 
-	k.mutex.Lock()
-	var _client *kgo.Client
-	if k.oneShot == nil || k.oneShot.key != cacheKey {
-		if k.oneShot != nil && k.oneShot.client != nil {
-			k.oneShot.client.Close()
-			k.oneShot = nil
-		}
-		_client, err := k.newConsumerClient(topic, group, isolationLevel, isLatest, startTimestamp, startOffset)
-		if err != nil {
-			k.mutex.Unlock()
-			result.Err = "Consumer Error：" + err.Error()
-			return result
-		}
-		k.oneShot = &oneShotCache{key: cacheKey, client: _client}
-	}
-	_client = k.oneShot.client
-	k.mutex.Unlock()
-
-	log.Println("开始poll...")
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeout)*time.Second)
-	defer cancel()
-
-	fetches := _client.PollRecords(ctx, num)
-
-	if fetches.IsClientClosed() {
-		k.mutex.Lock()
-		if k.oneShot != nil && k.oneShot.client == _client {
-			k.oneShot = nil
-		}
-		k.mutex.Unlock()
-		result.Err = "Client Closed, Please Retry"
+	cache, err := k.oneShotFor(connectedClient, cacheKey, topic, group, isolationLevel, isLatest, startTimestamp, startOffset)
+	if err != nil {
+		result.Err = "Consumer Error：" + err.Error()
 		return result
 	}
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		if len(fetches.Records()) == 0 {
+	cl := cache.client
+	records := cache.pending
+	if len(records) == 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeout)*time.Second)
+		defer cancel()
+		fetches := cl.PollRecords(ctx, num)
+		records = fetches.Records()
+
+		if fetches.IsClientClosed() {
+			k.discardOneShot(cl)
+			result.Err = "Client Closed, Please Retry"
+			return result
+		}
+		if len(records) == 0 && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			result.Err = "Consume Timeout, Maybe No Message"
 			return result
 		}
-	}
-	if errs := fetches.Errors(); len(errs) > 0 {
-		errStrs := make([]string, 0, len(errs))
-		for _, e := range errs {
-			if errors.Is(e.Err, context.DeadlineExceeded) || errors.Is(e.Err, context.Canceled) {
-				continue
+		var errStrs []string
+		for _, e := range fetches.Errors() {
+			if !errors.Is(e.Err, context.DeadlineExceeded) && !errors.Is(e.Err, context.Canceled) {
+				errStrs = append(errStrs, e.Err.Error())
 			}
-			errStrs = append(errStrs, e.Err.Error())
 		}
 		if len(errStrs) > 0 {
+			k.discardOneShot(cl)
 			result.Err = strings.Join(errStrs, "; ")
 			return result
 		}
 	}
-	log.Println("poll完成...", len(fetches.Records()))
 
-	res := make([]any, 0)
-	for i, v := range fetches.Records() {
+	count := min(num, len(records))
+	res := make([]any, 0, count)
+	for i, v := range records[:count] {
 		if v == nil {
 			continue
 		}
 		row, err := k.buildMessageRow(v, decompress, decode)
 		if err != nil {
-			result.Err = "Failed to decode message: " + err.Error()
+			// Retain the undelivered poll. Recreating a "latest" reader (or a
+			// group without commits) could miss these records on retry.
+			cache.pending = records
+			result.Err = fmt.Sprintf("Failed to decode %s-%d at offset %d: %v", v.Topic, v.Partition, v.Offset, err)
 			return result
 		}
 		row["ID"] = i
 		res = append(res, row)
+	}
+	clear(records[:count])
+	cache.pending = records[count:]
+	if len(cache.pending) == 0 {
+		cache.pending = nil
 	}
 	result.Results = res
 
 	fmt.Printf("耗时：%.4f秒\n", time.Since(st).Seconds())
 	fmt.Println(topic, group, num)
 
-	if group != "" && isCommit {
+	// PollRecords tracked offsets for the entire batch. If the user lowered
+	// the retry count, commit only when every record from that poll was delivered.
+	if isCommit && group != "" && len(cache.pending) == 0 {
 		log.Println("提交offset...")
 		// 带超时提交，避免 broker 不可达时无限重试导致 Wails 调用挂死
 		commitCtx, commitCancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer commitCancel()
-		if err := _client.CommitUncommittedOffsets(commitCtx); err != nil {
+		if err := cl.CommitUncommittedOffsets(commitCtx); err != nil {
+			k.discardOneShot(cl)
 			result.Err = "Failed to submit offsets: " + err.Error()
 			return result
 		}
@@ -1186,13 +1276,54 @@ func (k *Service) Consumer(topic string, group string, num, timeout int, decompr
 	return result
 }
 
+func (k *Service) discardOneShot(cl *kgo.Client) {
+	k.mutex.Lock()
+	isCurrent := k.oneShot != nil && k.oneShot.client == cl
+	if isCurrent {
+		k.oneShot = nil
+	}
+	k.mutex.Unlock()
+	if isCurrent {
+		cl.Close()
+	}
+}
+
+// oneShotFor 在排队等待 oneShotMu 后重新确认连接，避免旧请求误读或提交到新集群。
+func (k *Service) oneShotFor(connectedClient *kgo.Client, cacheKey, topic, group, isolationLevel string, isLatest bool, startTimestamp int, startOffset int64) (*oneShotCache, error) {
+	k.mutex.Lock()
+	defer k.mutex.Unlock()
+	if k.client == nil || k.client != connectedClient {
+		return nil, errors.New("cluster connection changed; retry on the active connection")
+	}
+	if k.oneShot != nil && k.oneShot.key == cacheKey {
+		return k.oneShot, nil
+	}
+	cl, err := k.newConsumerClient(topic, group, isolationLevel, isLatest, startTimestamp, startOffset)
+	if err != nil {
+		return nil, err
+	}
+	if k.oneShot != nil {
+		k.oneShot.client.Close()
+	}
+	k.oneShot = &oneShotCache{key: cacheKey, client: cl}
+	return k.oneShot, nil
+}
+
+func normalizeConsumerGroup(group string) string {
+	if group == "__kafka_king_auto_generate__" {
+		return "" // Compatibility with saved settings from before Direct Consume.
+	}
+	return group
+}
+
 // newConsumerClient 创建一个用于消费（单次或流式）的 kgo client。
 // 与主 client（k.client）分离，关闭互不影响。
 // group 为空时采用 Direct Consume 独立直连消费，不向 Kafka 注册消费组。
 func (k *Service) newConsumerClient(topic string, group string, isolationLevel string, isLatest bool, startTimestamp int, startOffset int64) (*kgo.Client, error) {
-	if group == "__kafka_king_auto_generate__" {
-		group = ""
+	if startOffset < -1 {
+		return nil, errors.New("start offset must be non-negative or -1 (unspecified)")
 	}
+	group = normalizeConsumerGroup(group)
 	conf := append(k.config,
 		kgo.ConsumeTopics(topic),
 	)
@@ -1206,8 +1337,24 @@ func (k *Service) newConsumerClient(topic string, group string, isolationLevel s
 	}
 
 	switch {
-	case startOffset > 0:
-		conf = append(conf, kgo.ConsumeResetOffset(kgo.NewOffset().At(startOffset)))
+	case startOffset >= 0:
+		offset := kgo.NewOffset().At(startOffset)
+		conf = append(conf, kgo.ConsumeResetOffset(offset))
+		if group != "" {
+			// Keep the explicit seek on the group's first assignment without
+			// resetting already visited partitions after a rebalance.
+			var seen sync.Map // partition -> struct{} (this consumer subscribes to one topic)
+			conf = append(conf, kgo.AdjustFetchOffsetsFn(
+				func(_ context.Context, offsets map[string]map[int32]kgo.Offset) (map[string]map[int32]kgo.Offset, error) {
+					for part := range offsets[topic] {
+						if _, already := seen.LoadOrStore(part, struct{}{}); !already {
+							offsets[topic][part] = offset
+						}
+					}
+					return offsets, nil
+				},
+			))
+		}
 	case startTimestamp != 0:
 		conf = append(conf, kgo.ConsumeResetOffset(kgo.NewOffset().AfterMilli(int64(startTimestamp))))
 	case isLatest:
@@ -1226,24 +1373,80 @@ func bool2int(b bool) int {
 	return 0
 }
 
-// getHeadersString 从RecordHeader切片获取json字符串
+// Keep the display format readable while preserving order, repeated names,
+// null values and binary values (which JSON cannot represent as UTF-8 text).
+type messageHeader struct {
+	Key      *string `json:"key"`
+	Value    *string `json:"value"`
+	Encoding string  `json:"encoding,omitempty"`
+}
+
 func getHeadersString(headers []kgo.RecordHeader) string {
 	if len(headers) == 0 {
 		return ""
 	}
-
-	headersMap := make(map[string]string)
+	rows := make([]messageHeader, 0, len(headers))
 	for _, h := range headers {
-		headersMap[h.Key] = string(h.Value)
+		row := messageHeader{Key: &h.Key}
+		if h.Value != nil {
+			value := string(h.Value)
+			if !utf8.Valid(h.Value) {
+				value = base64.StdEncoding.EncodeToString(h.Value)
+				row.Encoding = "base64"
+			}
+			row.Value = &value
+		}
+		rows = append(rows, row)
 	}
+	data, _ := json.Marshal(rows) // only string fields; cannot fail
+	return string(data)
+}
 
-	jsonBytes, err := json.Marshal(headersMap)
-	if err != nil {
-		//不影响主任务的执行，仅仅在对应的条目显示错误
-		return err.Error()
+func parseMessageHeaders(raw string) ([]kgo.RecordHeader, error) {
+	data := bytes.TrimSpace([]byte(raw))
+	if len(data) == 0 {
+		return nil, nil
 	}
-
-	return string(jsonBytes)
+	var rows []messageHeader
+	switch data[0] {
+	case '[':
+		if err := json.Unmarshal(data, &rows); err != nil {
+			return nil, err
+		}
+	case '{': // 兼容旧版的 JSON 对象格式（没有顺序或重名信息）
+		var old map[string]*string
+		if err := json.Unmarshal(data, &old); err != nil {
+			return nil, err
+		}
+		for key, value := range old {
+			rows = append(rows, messageHeader{Key: &key, Value: value})
+		}
+	default:
+		return nil, errors.New("expected a JSON array or object")
+	}
+	headers := make([]kgo.RecordHeader, 0, len(rows))
+	for _, row := range rows {
+		if row.Key == nil {
+			return nil, errors.New("missing header key")
+		}
+		h := kgo.RecordHeader{Key: *row.Key}
+		switch {
+		case row.Encoding == "":
+			if row.Value != nil {
+				h.Value = []byte(*row.Value)
+			}
+		case row.Encoding == "base64" && row.Value != nil:
+			var err error
+			h.Value, err = base64.StdEncoding.DecodeString(*row.Value)
+			if err != nil {
+				return nil, err
+			}
+		default:
+			return nil, errors.New("invalid header encoding")
+		}
+		headers = append(headers, h)
+	}
+	return headers, nil
 }
 
 // GetAcls 获取 ACL 列表

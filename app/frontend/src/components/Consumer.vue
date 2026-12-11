@@ -143,7 +143,8 @@
       <n-form-item :label="t('consumer.startOffset')" path="startOffset">
         <n-tooltip>
           <template #trigger>
-            <n-input-number v-model:value="select.startOffset" :min="0" style="max-width: 140px" clearable />
+            <n-input-number v-model:value="select.startOffset" :min="0" :max="Number.MAX_SAFE_INTEGER"
+              :precision="0" style="max-width: 140px" clearable />
           </template>
           {{ t('consumer.startOffsetTip') }}
         </n-tooltip>
@@ -229,14 +230,14 @@
       </n-switch>
     </n-flex>
     <!-- 消息列表 -->
-    <n-data-table :bordered="true" :columns="refColumns(columns)" :data="filter_messages" :pagination="pagination"
+    <n-data-table :bordered="true" :columns="refColumns(columns)" :data="filter_messages" :row-key="messageRowKey" :pagination="pagination"
       striped />
   </n-flex>
 
   <!-- 回放对话框 -->
   <n-modal v-model:show="showReplay" preset="dialog" :title="t('consumer.replay')">
     <n-flex vertical>
-      <n-text>{{ t('consumer.replayTip', { count: filter_messages.length }) }}</n-text>
+      <n-text>{{ t('consumer.replayTip', { count: replayRows.length }) }}</n-text>
       <n-select v-model:value="replayTarget" :options="topic_data" filterable :placeholder="t('consumer.replayTarget')" />
     </n-flex>
     <template #action>
@@ -247,7 +248,7 @@
 </template>
 <script setup>
 import { onMounted, onUnmounted, ref, shallowRef, h, nextTick, watch, onActivated } from 'vue'
-import emitter, { setConnectName, getConnectName } from "../utils/eventBus";
+import emitter, { getConnectName } from "../utils/eventBus";
 import { createCsvContent, download_file, refColumns, renderIcon, renderSelect } from "../utils/common";
 import {
   DriveFileMoveTwotone, MessageOutlined, ContentCopyOutlined, ExpandMoreOutlined, ExpandLessOutlined,
@@ -258,7 +259,7 @@ import {
   Consumer, GetGroups, GetStreamState, GetTopics, ReproduceMessages,
   StartStreamConsumer, StopStreamConsumer,
 } from "../../wailsjs/go/service/Service";
-import { EventsOn, EventsOff } from "../../wailsjs/runtime";
+import { EventsOn } from "../../wailsjs/runtime";
 import { useI18n } from "vue-i18n";
 
 const { t } = useI18n()
@@ -268,6 +269,8 @@ const message = useMessage()
 const topic_data = ref([]);
 const group_data = ref([]);
 let messages = []
+let nextMessageID = 0
+const messageRowKey = row => row.ID
 const filter_messages = shallowRef([])
 const searchText = ref(null)
 const filterRegex = ref(false)
@@ -305,14 +308,21 @@ const streamRate = ref(0)
 const autoScroll = ref(true)
 const maxStreamMessages = ref(10000)
 let streamMsgTimestamps = []
-let streamEventsRegistered = false
+let streamDisposers = []
+let streamStateVersion = 0
+let pendingStream = null
 let renderScheduled = false
 let currentConnectName = ''
+let connectionVersion = 0
+let dataRequest = 0
+let disposed = false
 
 // 回放
 const showReplay = ref(false)
 const replayTarget = ref(null)
+const replayRows = shallowRef([])
 const replaying = ref(false)
+watch(showReplay, show => { if (!show) replayRows.value = [] })
 
 // 内存保护：最大缓存 200MB，基于估算的消息大小
 const MAX_MESSAGES_SIZE = 200 * 1024 * 1024
@@ -322,6 +332,7 @@ const estimateMsgSize = (msg) => {
   let size = 0
   if (msg.Value) size += msg.Value.length * 2 // UTF-16 实际内存
   if (msg.Key) size += msg.Key.length * 2
+  if (msg.Headers) size += msg.Headers.length * 2
   return size + 400 // 消息对象固定开销
 }
 
@@ -333,9 +344,11 @@ const formatSize = (bytes) => {
 }
 
 const scheduleRender = () => {
+  if (renderScheduled) return
   renderScheduled = true
   requestAnimationFrame(() => {
     renderScheduled = false
+    if (disposed) return
     searchData()
     if (autoScroll.value) {
       nextTick(() => {
@@ -348,172 +361,144 @@ const scheduleRender = () => {
   })
 }
 
+const normalizeGroup = group => typeof group === 'string' && group !== '__kafka_king_auto_generate__' ? group : ''
+const CACHE_PARAMS_KEY = 'kafkaKing:consumer:params:'
+const CACHE_TOPIC_KEY = 'kafkaKing:consumer:topic:'
+
+const updateStreams = (streams) => {
+  ++streamStateVersion
+  activeStreams.value = streams
+  streamRunning.value = streams.some(s => s.running)
+  if (!streamRunning.value) {
+    streamRate.value = 0
+    streamMsgTimestamps = []
+  }
+}
+
 const refreshStreams = async () => {
+  const version = connectionVersion
+  const state = streamStateVersion
   try {
     const res = await GetStreamState()
-    if (res.err === "") {
-      activeStreams.value = res.result?.streams || []
-      streamRunning.value = activeStreams.value.some(s => s.running)
+    if (version === connectionVersion && state === streamStateVersion && !res.err) {
+      updateStreams(res.result?.streams || [])
     }
   } catch (e) {
-    console.error(e)
+    if (version === connectionVersion) console.error(e)
   }
 }
 
-const refreshTopic = async () => {
-  await getData()
+const restoreTopic = () => {
+  if (!currentConnectName) return
+  const cached = localStorage.getItem(CACHE_TOPIC_KEY + currentConnectName)
+  if (topic_data.value.some(option => option.value === cached)) {
+    select.value.selectedTopic = cached
+  }
 }
 
-const selectNode = async (node) => {
-  if (activeStreams.value.length > 0) {
-    await StopStreamConsumer("")
+const getData = async () => {
+  if (!currentConnectName) return
+  const request = ++dataRequest
+  const load = async (fetch, apply) => {
+    try {
+      const res = await fetch()
+      if (request !== dataRequest) return
+      if (res.err) throw new Error(res.err)
+      apply(res.results || [])
+    } catch (error) {
+      if (request === dataRequest) message.error(error?.message ?? String(error), { duration: 5000 })
+    }
   }
+  // Direct consumption must not wait for permissions or a response from ListGroups.
+  await Promise.all([
+    load(() => GetTopics(false), topicRows => {
+      const options = topicRows.map(({ topic }) => ({ label: topic, value: topic }))
+      topic_data.value = options.sort((a, b) => a.label.localeCompare(b.label))
+      if (!options.some(option => option.value === select.value.selectedTopic)) {
+        select.value.selectedTopic = null
+        restoreTopic()
+      }
+    }),
+    load(GetGroups, groupRows => {
+      const options = groupRows.map(({ Group, State, ProtocolType, Coordinator }) => ({
+        label: Group, value: Group, State, ProtocolType, Coordinator,
+      }))
+      group_data.value = [{ label: t('consumer.noGroupOption'), value: '' },
+        ...options.sort((a, b) => a.label.localeCompare(b.label))]
+    }),
+  ])
+}
+
+const selectNode = (node) => {
+  ++connectionVersion
+  ++dataRequest
   currentConnectName = node?.name || ''
-  setConnectName(currentConnectName)
   topic_data.value = []
-  group_data.value = []
+  group_data.value = [{ label: t('consumer.noGroupOption'), value: '' }]
   messages = []
   filter_messages.value = []
   totalMessagesSize = 0
   totalReceived.value = 0
   streamMsgCount.value = 0
-  activeStreams.value = []
-  streamRunning.value = false
-  select.value.selectedTopic = null
-  select.value.selectedGroup = null
-  loading.value = false
-  await getData()
+  // The backend has already stopped the previous connection's streams at this point.
+  pendingStream = null
+  updateStreams([])
+  loading.value = streamStarting.value = streamStopping.value = false
+  showReplay.value = replaying.value = false
+  replayRows.value = []
+  replayTarget.value = null
+  let params = {}
+  try {
+    params = JSON.parse(localStorage.getItem(CACHE_PARAMS_KEY + currentConnectName)) || {}
+  } catch (_) {}
+  Object.assign(select.value, {
+    selectedTopic: null,
+    selectedGroup: normalizeGroup(params.selectedGroup) || null,
+    isCommit: false,
+    maxMessages: Number.isSafeInteger(params.maxMessages) && params.maxMessages > 0 ? params.maxMessages : 100,
+    timeout: Number.isSafeInteger(params.timeout) && params.timeout > 0 ? params.timeout : 5,
+  })
+  return getData()
 }
 
-// 当消费组清空（无消费组模式）时，自动关闭提交 Offset 开关
-watch(() => select.value.selectedGroup, (val) => {
-  if (!val) {
-    select.value.isCommit = false
-  }
-})
+watch(() => select.value.selectedGroup, group => {
+  if (!normalizeGroup(group)) select.value.isCommit = false
+}, { flush: 'sync' })
 
-// 消费参数变更时持久化到 localStorage
-const CACHE_PARAMS_KEY = 'kafkaKing:consumer:params:'
 watch(() => select.value, (val) => {
   if (currentConnectName) {
     const cache = {
-      selectedGroup: val.selectedGroup || null,
+      selectedGroup: normalizeGroup(val.selectedGroup) || null,
       maxMessages: val.maxMessages,
       timeout: val.timeout,
     }
     localStorage.setItem(CACHE_PARAMS_KEY + currentConnectName, JSON.stringify(cache))
   }
   if (currentConnectName && val.selectedTopic) {
-    localStorage.setItem('kafkaKing:consumer:topic:' + currentConnectName, val.selectedTopic)
+    localStorage.setItem(CACHE_TOPIC_KEY + currentConnectName, val.selectedTopic)
   }
 }, { deep: true })
 
-onMounted(async () => {
+onMounted(() => {
   emitter.on('selectNode', selectNode)
-  emitter.on('refreshTopic', refreshTopic)
-  getData()
-  await registerStreamEvents()
-  await refreshStreams()
+  emitter.on('refreshTopic', getData)
+  registerStreamEvents()
+  selectNode({ name: getConnectName() })
+  refreshStreams()
 })
 
-// keep-alive 缓存激活时从 localStorage 恢复 topic
-onActivated(() => {
-  const connectName = currentConnectName || getConnectName()
-  if (connectName) {
-    const cached = localStorage.getItem('kafkaKing:consumer:topic:' + connectName)
-    if (cached) {
-      select.value.selectedTopic = cached
-    }
-  }
-})
+// Topics.vue writes the chosen topic before navigating to this (cached) page.
+onActivated(restoreTopic)
 
 onUnmounted(() => {
-  if (activeStreams.value.length > 0) {
-    StopStreamConsumer("")
-  }
-  EventsOff("consumer-msg")
-  EventsOff("consumer-err")
-  EventsOff("consumer-start")
-  EventsOff("consumer-end")
-  streamEventsRegistered = false
+  disposed = true
+  ++connectionVersion
+  ++dataRequest
+  emitter.off('selectNode', selectNode)
+  emitter.off('refreshTopic', getData)
+  for (const dispose of streamDisposers) dispose()
 })
 
-
-const getData = async () => {
-  try {
-    const res = await GetTopics()
-    if (res.err !== "") {
-      message.error(res.err, { duration: 5000 })
-    } else {
-      let topic_data_lst = []
-      if (res.results) {
-        res.results.sort((a, b) => a['topic'] > b['topic'] ? 1 : -1)
-        for (const k in res.results) {
-          topic_data_lst.push({
-            "label": res.results[k]['topic'],
-            "value": res.results[k]['topic']
-          })
-        }
-      }
-      topic_data.value = topic_data_lst
-      // 从缓存恢复上次选的 topic
-      if (currentConnectName && !select.value.selectedTopic) {
-        const cached = localStorage.getItem('kafkaKing:consumer:topic:' + currentConnectName)
-        if (cached) {
-          select.value.selectedTopic = cached
-        }
-      }
-    }
-    const res2 = await GetGroups()
-    if (res2.err !== "") {
-      message.error(res2.err, { duration: 5000 })
-    } else {
-      let groups = [{
-        label: t('consumer.noGroupOption'),
-        value: '',
-      }]
-      for (const k in res2.results) {
-        const g_data = res2.results[k]
-        groups.push({
-          label: g_data['Group'],
-          value: g_data['Group'],
-          State: g_data['State'],
-          ProtocolType: g_data['ProtocolType'],
-          Coordinator: g_data['Coordinator'],
-        })
-      }
-      groups.sort((a, b) => {
-        if (a.value === '') return -1
-        if (b.value === '') return 1
-        return a['label'] > b['label'] ? 1 : -1
-      })
-      group_data.value = groups
-
-      // 恢复上次的消费参数（消费组、数量、超时）
-      if (currentConnectName) {
-        const cached = localStorage.getItem(CACHE_PARAMS_KEY + currentConnectName)
-        if (cached) {
-          try {
-            const params = JSON.parse(cached)
-            if (params.selectedGroup && params.selectedGroup !== '__kafka_king_auto_generate__' && groups.some(g => g.value === params.selectedGroup)) {
-              select.value.selectedGroup = params.selectedGroup
-            } else {
-              select.value.selectedGroup = null
-            }
-            if (typeof params.maxMessages === 'number') {
-              select.value.maxMessages = params.maxMessages
-            }
-            if (typeof params.timeout === 'number') {
-              select.value.timeout = params.timeout
-            }
-          } catch (_) {}
-        }
-      }
-    }
-  } catch (e) {
-    message.error(e.message, { duration: 5000 })
-  }
-}
 
 // 分页配置
 const pageKey = 'kafkaKing:consumer:pageKey'
@@ -608,28 +593,32 @@ const columns = [
 
 // 获取消息
 const consume = async () => {
+  if (loading.value) return
   if (!select.value.selectedTopic) {
     message.error(t('message.selectTopic'), { duration: 5000 })
     return
   }
+  const group = normalizeGroup(select.value.selectedGroup)
+  const version = connectionVersion
   loading.value = true
   try {
     // 如果是首次消费且指定了消费组，显示重平衡提示
-    if (isFirstConsume.value && select.value.selectedGroup) {
+    if (isFirstConsume.value && group) {
       message.info(t('consumer.firstConsumeTip'))
       isFirstConsume.value = false
     }
 
-    const result = await Consumer(select.value.selectedTopic, select.value.selectedGroup || "",
+    const result = await Consumer(select.value.selectedTopic, group,
       select.value.maxMessages, select.value.timeout, select.value.decompress,
       select.value.isolationLevel,
-      select.value.isCommit, select.value.isLatest, select.value.startTimestamp,
-      select.value.startOffset || 0, select.value.decode)
+      group !== '' && select.value.isCommit, select.value.isLatest, select.value.startTimestamp ?? 0,
+      select.value.startOffset ?? -1, select.value.decode)
 
+    if (version !== connectionVersion) return
     if (result.err !== "") {
       message.error(result.err, { duration: 5000 })
     } else {
-      messages = result.results
+      messages = (result.results || []).map(row => ({ ...row, ID: nextMessageID++ }))
       // 手动消费后重新计算缓存大小
       totalMessagesSize = 0
       for (const msg of messages) {
@@ -639,9 +628,9 @@ const consume = async () => {
       message.success(t('message.fetchSuccess'))
     }
   } catch (e) {
-    message.error(e.message, { duration: 5000 })
+    if (version === connectionVersion) message.error(e.message, { duration: 5000 })
   } finally {
-    loading.value = false
+    if (version === connectionVersion) loading.value = false
   }
 }
 
@@ -650,12 +639,11 @@ function newStreamID() {
 }
 
 function registerStreamEvents() {
-  if (streamEventsRegistered) return
-  streamEventsRegistered = true
-
-  EventsOn("consumer-msg", (payload) => {
-    if (!payload || !payload.rows || payload.rows.length === 0) return
-    const rows = payload.rows.map(r => ({ ...r, Stream: String(payload.id || '').slice(0, 6) }))
+  const isCurrentStream = (id) => id && ((pendingStream?.id === id && !pendingStream.ended) ||
+    activeStreams.value.some(s => s.id === id))
+  streamDisposers = [EventsOn("consumer-msg", (payload) => {
+    if (!isCurrentStream(payload?.id) || !payload.rows?.length) return
+    const rows = payload.rows.map(r => ({ ...r, ID: nextMessageID++, Stream: payload.id.slice(0, 6) }))
     messages.push(...rows)
     totalReceived.value += rows.length
 
@@ -695,110 +683,103 @@ function registerStreamEvents() {
     }
 
     scheduleRender()
-  })
-
-  EventsOn("consumer-err", (payload) => {
-    const errText = typeof payload === 'string' ? payload : payload?.err
-    message.warning(String(errText ?? ''), { duration: 5000 })
-  })
-
-  EventsOn("consumer-start", (payload) => {
-    streamStarting.value = false
-    if (payload && payload.id) {
-      const exists = activeStreams.value.some(s => s.id === payload.id)
-      if (!exists) {
-        activeStreams.value.push({
-          id: payload.id,
-          topic: payload.topic || '',
-          group: payload.group || '',
-          running: true,
-        })
-      } else {
-        activeStreams.value.find(s => s.id === payload.id).running = true
-      }
-    }
-    streamRunning.value = true
-    message.success(t('message.streamStarted'))
-  })
-
-  EventsOn("consumer-end", (payload) => {
-    const id = payload?.id ?? payload
-    activeStreams.value = activeStreams.value.filter(s => s.id !== id)
-    streamRunning.value = activeStreams.value.some(s => s.running)
-    if (activeStreams.value.length === 0) {
-      streamStopping.value = false
-      streamRate.value = 0
-      streamMsgTimestamps = []
-    }
-  })
+  }), EventsOn("consumer-err", (payload) => {
+    if (isCurrentStream(payload?.id)) message.warning(payload.err, { duration: 5000 })
+  }), EventsOn("consumer-end", (payload) => {
+    const id = payload?.id
+    if (!isCurrentStream(id)) return
+    if (pendingStream?.id === id) pendingStream.ended = true
+    updateStreams(activeStreams.value.filter(s => s.id !== id))
+  })]
 }
 
 async function startStream() {
-  if (!select.value.selectedTopic) {
+  if (streamStarting.value || streamStopping.value) return
+  const topic = select.value.selectedTopic
+  const group = normalizeGroup(select.value.selectedGroup)
+  if (!topic) {
     message.error(t('message.selectTopic'), { duration: 5000 })
     return
   }
+  const version = connectionVersion
+  const stream = { id: newStreamID(), topic, group, running: true, ended: false }
+  pendingStream = stream
+  ++streamStateVersion
   streamStarting.value = true
-
   try {
     const result = await StartStreamConsumer(
-      newStreamID(),
-      select.value.selectedTopic, select.value.selectedGroup || "",
-      select.value.maxMessages, select.value.timeout, select.value.decompress,
+      stream.id, topic, group, select.value.maxMessages, select.value.timeout, select.value.decompress,
       select.value.isolationLevel,
-      select.value.isCommit, select.value.isLatest,
-      select.value.startTimestamp || 0, select.value.startOffset || 0, select.value.decode)
+      group !== '' && select.value.isCommit, select.value.isLatest,
+      select.value.startTimestamp ?? 0, select.value.startOffset ?? -1, select.value.decode)
 
-    if (result.err !== "") {
+    if (version !== connectionVersion) return
+    if (result.err) {
       message.error(result.err, { duration: 5000 })
-      streamStarting.value = false
-    } else {
-      await refreshStreams()
+    } else if (!stream.ended) {
+      updateStreams([...activeStreams.value, stream])
+      message.success(t('message.streamStarted'))
     }
   } catch (e) {
-    message.error(e.message, { duration: 5000 })
-    streamStarting.value = false
+    if (version === connectionVersion) message.error(e.message, { duration: 5000 })
+  } finally {
+    if (version === connectionVersion) {
+      pendingStream = null
+      streamStarting.value = false
+    } else if (!disposed) {
+      // The start RPC itself may have raced the reconnect. These IDs are unique.
+      await StopStreamConsumer(stream.id).catch(console.error)
+    }
   }
 }
 
 async function stopStream(id) {
+  const version = connectionVersion
   try {
-    await StopStreamConsumer(id)
+    const result = await StopStreamConsumer(id)
+    if (version !== connectionVersion) return
+    if (result.err) throw new Error(result.err)
+    updateStreams(activeStreams.value.filter(s => s.id !== id))
   } catch (e) {
-    message.error(e.message, { duration: 5000 })
+    if (version === connectionVersion) message.error(e.message, { duration: 5000 })
   }
-  await refreshStreams()
 }
 
 async function stopAllStreams() {
+  if (streamStarting.value || streamStopping.value) return
+  const version = connectionVersion
   streamStopping.value = true
   try {
-    await StopStreamConsumer("")
-  } catch (e) {
-    message.error(e.message, { duration: 5000 })
-    streamStopping.value = false
+    // Stop only the streams visible when clicked, never streams from a newer connection.
+    await Promise.all(activeStreams.value.map(s => stopStream(s.id)))
+  } finally {
+    if (version === connectionVersion) streamStopping.value = false
   }
-  await refreshStreams()
 }
 
-// 回放：把当前表格中的消息原样发到目标 topic
+// 回放：冻结对话框中待确认的消息，避免流式消费/筛选让待发送范围变化。
 const openReplay = () => {
   if (filter_messages.value.length === 0) {
     message.warning(t('consumer.replayEmpty'), { duration: 5000 })
     return
   }
+  if (replaying.value) return
+  replayRows.value = filter_messages.value.slice()
   replayTarget.value = select.value.selectedTopic
   showReplay.value = true
 }
 
 const doReplay = async () => {
+  if (!showReplay.value || replaying.value || !replayRows.value.length) return
   if (!replayTarget.value) {
     message.error(t('message.selectTopic'), { duration: 5000 })
     return
   }
+  const version = connectionVersion
   replaying.value = true
   try {
-    const res = await ReproduceMessages(replayTarget.value, filter_messages.value)
+    const res = await ReproduceMessages(replayTarget.value, replayRows.value)
+    if (version !== connectionVersion) return
     if (res.err !== "") {
       message.error(res.err, { duration: 5000 })
     } else {
@@ -806,9 +787,9 @@ const doReplay = async () => {
       showReplay.value = false
     }
   } catch (e) {
-    message.error(e.message, { duration: 5000 })
+    if (version === connectionVersion) message.error(e.message, { duration: 5000 })
   } finally {
-    replaying.value = false
+    if (version === connectionVersion) replaying.value = false
   }
 }
 

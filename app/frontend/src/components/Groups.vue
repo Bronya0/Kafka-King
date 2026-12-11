@@ -24,13 +24,13 @@
       <n-button @click="downloadAllDataCsv" :render-icon="renderIcon(DriveFileMoveTwotone)">{{ t('common.csv') }}
       </n-button>
     </n-flex>
-    <n-input v-model:value="searchText" clearable placeholder="search" style="max-width: 20%"
-             @keyup.enter="searchData"/>
+    <n-input v-model:value="searchText" clearable placeholder="search" style="max-width: 20%"/>
 
     <n-spin :show="loading" :description="t('common.connecting')">
       <n-data-table
           :columns="refColumns(columns)"
           :data="filter_data"
+          :row-key="rowKey"
           size="small"
           :bordered="false"
           striped
@@ -48,11 +48,10 @@
         <n-select v-model:value="resetForm.strategy" :options="resetStrategyOptions" style="width: 260px"/>
       </n-form-item>
       <n-form-item v-if="resetForm.strategy === 'timestamp'" :label="t('consumer.startTimestamp')">
-        <n-date-picker v-model:value="resetForm.timestamp" type="datetime" style="width: 260px"
-                       value-format="timestamp"/>
+        <n-date-picker v-model:value="resetForm.timestamp" type="datetime" style="width: 260px"/>
       </n-form-item>
       <n-form-item v-if="resetForm.strategy === 'absolute'" :label="t('group.resetOffsetValue')">
-        <n-input-number v-model:value="resetForm.offset" :min="0" style="width: 260px"/>
+        <n-input v-model:value="resetForm.offset" :input-props="{ inputmode: 'numeric' }" style="width: 260px"/>
       </n-form-item>
       <n-form-item :label="t('group.resetTopics')">
         <n-dynamic-tags v-model:value="resetForm.topics"/>
@@ -61,97 +60,72 @@
     </n-form>
     <template #action>
       <n-button @click="showReset = false">{{ t('common.cancel') }}</n-button>
-      <n-button type="warning" :loading="resetLoading" @click="doReset">{{ t('common.enter') }}</n-button>
+      <n-button type="warning" :loading="Boolean(requests.write)" :onClick="submitReset">{{ t('common.enter') }}</n-button>
     </template>
   </n-modal>
 
   <n-drawer v-model:show="showDrawer" :width="800">
-    <n-drawer-content :title="t('group.member')">
+    <n-drawer-content :title="`${t('group.member')} — ${memberGroup}`">
       <n-data-table
           :columns="refColumns(members_columns)"
           :data="members_data"
+          :row-key="memberRowKey"
           :bordered="false"
-          :pagination="pagination"
+          :pagination="{ defaultPageSize: 10 }"
       />
     </n-drawer-content>
   </n-drawer>
 
 </template>
 <script setup>
-import {h, onMounted, ref} from "vue";
+import {computed, h, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowReactive, shallowRef, watch} from "vue";
 import emitter from "../utils/eventBus";
-import {NButton, NButtonGroup, NDataTable, NIcon, NInput, NInputNumber, NModal, NDatePicker, NPopconfirm, NSelect, NTag, NText, useMessage} from 'naive-ui'
+import {NButton, NButtonGroup, NDataTable, NIcon, NInput, NModal, NDatePicker, NSelect, NTag, NText, useDialog, useMessage} from 'naive-ui'
 import {createCsvContent, download_file, refColumns, renderIcon} from "../utils/common";
 import {DeleteForeverTwotone, DriveFileMoveTwotone, RefreshOutlined, SettingsTwotone, RestoreOutlined} from "@vicons/material";
 import {DeleteGroup, GetGroupMembers, GetGroups, ResetGroupOffsets} from "../../wailsjs/go/service/Service";
 import {useI18n} from "vue-i18n";
 
 const {t} = useI18n()
-
-const group_data = ref([])
-const members_data = ref([])
-const loading = ref(false)
-const showDrawer = ref(false)
 const message = useMessage()
+const dialog = useDialog()
 
-const filter_data = ref([])
+const group_data = shallowRef([])
+const members_data = shallowRef([])
+const memberGroup = ref('')
+const showDrawer = ref(false)
 const searchText = ref(null)
+const showReset = ref(false)
+const resetForm = ref({group: '', strategy: 'end', timestamp: null, offset: '', topics: []})
+const rowKey = row => row.Group
+const memberRowKey = row => row.MemberID
+const submitReset = shallowRef(null)
+let deleteDialog = null
+let pageActive = true
 
-const selectNode = async (node) => {
-  group_data.value = []
-  filter_data.value = []
-  members_data.value = []
-  searchText.value = null
-
-  loading.value = false
-  await getData()
-}
-
-onMounted(() => {
-  emitter.on('selectNode', selectNode)
-  getData()
+const filter_data = computed(() => {
+  const query = searchText.value?.toLowerCase()
+  return query ? group_data.value.filter(row => Object.values(row).some(value =>
+      String(value).toLowerCase().includes(query))) : group_data.value
 })
 
+const requests = shallowReactive({groups: null, members: null, write: null})
+const loading = computed(() => Object.values(requests).some(Boolean))
 
-const getData = async () => {
-  loading.value = true
+// The bridge uses the selected cluster. Only the current request in each
+// channel may update the view, show a toast, or clear that channel's spinner.
+const runLatest = async (kind, invoke, apply) => {
+  const token = requests[kind] = Symbol()
   try {
-    const res = await GetGroups()
-    if (res.err !== "") {
-      message.error(res.err, {duration: 5000})
-    } else {
-      if (res.results) {
-        res.results.sort((a, b) => a['Group'] > b['Group'] ? 1 : -1)
-        group_data.value = res.results
-        console.log(res.results)
-        searchData()
-      }
-    }
+    const res = await invoke()
+    if (requests[kind] !== token) return
+    if (res.err) throw new Error(res.err)
+    apply(res)
   } catch (e) {
-    message.error(e.message, {duration: 5000})
+    if (requests[kind] === token) message.error(e?.message ?? String(e), {duration: kind === 'write' ? 8000 : 5000})
+  } finally {
+    if (requests[kind] === token) requests[kind] = null
   }
-  loading.value = false
-}
-
-const getMembers = async (group) => {
-  loading.value = true
-  try {
-    const res = await GetGroupMembers([group])
-    if (res.err !== "") {
-      message.error(res.err, {duration: 5000})
-    } else {
-      if (res.results[0]) {
-        let data0 = res.results[0]
-        members_data.value = data0['Members']
-      } else {
-        message.warning(t('message.noMemberFound'))
-      }
-    }
-
-  } catch (e) {
-    message.error(e.message, {duration: 5000})
-  }
-  loading.value = false
 }
 
 const pagination = ref({
@@ -159,22 +133,84 @@ const pagination = ref({
   pageSize: 10,
   showSizePicker: true,
   pageSizes: [5, 10, 20, 30, 40],
-  onChange: (page) => {
-    pagination.value.page = page
-  },
-  onUpdatePageSize: (pageSize) => {
+  onUpdatePage: page => { pagination.value.page = page },
+  onUpdatePageSize: pageSize => {
     pagination.value.pageSize = pageSize
     pagination.value.page = 1
   },
 })
 
-const downloadAllDataCsv = async () => {
-  const csvContent = createCsvContent(
-      group_data.value, columns
-  )
-  download_file(csvContent, 'kafka-group.csv', 'text/csv;charset=utf-8;')
+const isCurrentGroup = row => pageActive && filter_data.value.includes(row)
+const closeActions = () => {
+  const confirmation = deleteDialog
+  deleteDialog = null
+  // DialogProvider attaches its destroy target at render time.
+  if (confirmation) nextTick(() => confirmation.destroy())
+  submitReset.value = null
+  showReset.value = false
+  requests.members = null
+  showDrawer.value = false
+  memberGroup.value = ''
+  members_data.value = []
 }
 
+const getData = () => runLatest('groups', GetGroups, res => {
+  closeActions()
+  group_data.value = [...(res.results ?? [])].sort((a, b) => a.Group.localeCompare(b.Group))
+  const lastPage = Math.max(1, Math.ceil(filter_data.value.length / pagination.value.pageSize))
+  pagination.value.page = Math.min(pagination.value.page, lastPage)
+})
+
+const getMembers = row => {
+  if (!isCurrentGroup(row)) return
+  const group = row.Group
+  showDrawer.value = false
+  members_data.value = []
+  return runLatest('members', () => GetGroupMembers([group]), res => {
+    const detail = res.results?.find(item => item.Group === group)
+    if (!detail) {
+      message.warning(t('message.noMemberFound'))
+      return
+    }
+    memberGroup.value = group
+    members_data.value = detail.Members ?? []
+    showDrawer.value = true
+  })
+}
+
+const selectNode = () => {
+  closeActions()
+  requests.groups = requests.write = null
+  group_data.value = []
+  searchText.value = null
+  pagination.value.page = 1
+  getData()
+}
+
+watch(searchText, () => {
+  closeActions()
+  pagination.value.page = 1
+}, {flush: 'sync'})
+watch(() => [pagination.value.page, pagination.value.pageSize], closeActions, {flush: 'sync'})
+onMounted(() => {
+  emitter.on('selectNode', selectNode)
+  getData()
+})
+onActivated(() => { pageActive = true })
+onDeactivated(() => {
+  pageActive = false
+  closeActions()
+})
+onBeforeUnmount(() => {
+  pageActive = false
+  emitter.off('selectNode', selectNode)
+  closeActions()
+  requests.groups = requests.write = null
+})
+
+const downloadAllDataCsv = () => {
+  download_file(createCsvContent(group_data.value, columns), 'kafka-group.csv', 'text/csv;charset=utf-8;')
+}
 
 const columns = [
   {title: 'Group', key: 'Group', width: 60},
@@ -207,10 +243,7 @@ const columns = [
                 {
                   strong: true,
                   secondary: true,
-                  onClick: async () => {
-                    await getMembers(row['Group'])
-                    showDrawer.value = true
-                  }
+                  onClick: () => getMembers(row)
                 },
                 {default: () => t('group.member'), icon: () => h(NIcon, null, {default: () => h(SettingsTwotone)})}
             ),
@@ -220,7 +253,8 @@ const columns = [
                   strong: true,
                   secondary: true,
                   type: 'warning',
-                  onClick: () => openReset(row['Group'])
+                  disabled: Boolean(requests.write),
+                  onClick: () => openReset(row)
                 },
                 {
                   default: () => t('group.resetOffset'),
@@ -228,27 +262,15 @@ const columns = [
                 }
             ),
             h(
-                NPopconfirm,
+                NButton,
                 {
-                  onPositiveClick: () => deleteGroups(row["Group"])
+                  strong: true,
+                  secondary: true,
+                  type: 'error',
+                  disabled: Boolean(requests.write),
+                  onClick: () => confirmDelete(row)
                 },
-                {
-                  trigger: () =>
-                      h(
-                          NButton,
-                          {
-                            strong: true,
-                            secondary: true,
-                            type: 'error'
-                          },
-                          {
-                            default: () => t('common.delete'),
-                            icon: () => h(NIcon, null, {default: () => h(DeleteForeverTwotone)})
-                          }
-                      )
-                  ,
-                  default: () => `${t('common.deleteOk')} Group: ${row["Group"]}?`
-                }
+                {default: () => t('common.delete'), icon: () => h(NIcon, null, {default: () => h(DeleteForeverTwotone)})}
             ),
           ]
         }
@@ -274,7 +296,7 @@ const members_columns = [
         return h(
             NTag,
             {type: 'info', style: {marginRight: '6px', marginBottom: '6px'}},
-            {default: () => `${topic}: ${partitions.join(', ')}`}
+            {default: () => `${topic}: ${partitions?.join(', ') ?? ''}`}
         );
       });
       return h('div', {style: {display: 'flex', flexWrap: 'wrap'}}, tags);
@@ -282,46 +304,34 @@ const members_columns = [
   }
 ]
 
-const deleteGroups = async (group) => {
-  loading.value = true
-  try {
-    const res = await DeleteGroup(group)
-    if (res.err !== "") {
-      message.error(res.err, {duration: 5000})
-    } else {
-      message.success(t('common.deleteFinish'))
-      await getData()
-    }
-  } catch (e) {
-    message.error(e.message, {duration: 5000})
-  }
-  loading.value = false
-
+const confirmDelete = row => {
+  if (!isCurrentGroup(row) || requests.write) return
+  closeActions()
+  let confirmed = false
+  const cancel = () => { if (deleteDialog === confirmation) deleteDialog = null }
+  const confirmation = dialog.warning({
+    title: t('common.delete'),
+    content: `${t('common.deleteOk')} Group: ${row.Group}`,
+    positiveText: t('common.enter'),
+    negativeText: t('common.cancel'),
+    onNegativeClick: cancel,
+    onClose: cancel,
+    onEsc: cancel,
+    onMaskClick: cancel,
+    onAfterLeave: cancel,
+    onPositiveClick: () => {
+      if (confirmed || deleteDialog !== confirmation || !isCurrentGroup(row) || requests.write) return
+      confirmed = true
+      return runLatest('write', () => DeleteGroup(row.Group), () => {
+        message.success(t('common.deleteFinish'))
+        getData()
+      })
+    },
+  })
+  deleteDialog = confirmation
 }
 
-const searchData = () => {
-  if (searchText.value) {
-    const query = searchText.value.toLowerCase();
-    filter_data.value = group_data.value.filter(item => {
-      return Object.values(item).some(val =>
-          String(val).toLowerCase().includes(query)
-      );
-    });
-  } else {
-    filter_data.value = group_data.value;
-  }
-};
-
 // ---- 重置消费组 Offset ----
-const showReset = ref(false)
-const resetLoading = ref(false)
-const resetForm = ref({
-  group: '',
-  strategy: 'end',
-  timestamp: null,
-  offset: 0,
-  topics: [],
-})
 const resetStrategyOptions = [
   {label: () => t('group.resetToEnd'), value: 'end'},
   {label: () => t('group.resetToStart'), value: 'start'},
@@ -329,38 +339,43 @@ const resetStrategyOptions = [
   {label: () => t('group.resetToAbsolute'), value: 'absolute'},
 ]
 
-const openReset = (group) => {
-  resetForm.value = {group, strategy: 'end', timestamp: null, offset: 0, topics: []}
+const openReset = row => {
+  if (!isCurrentGroup(row) || requests.write) return
+  closeActions()
+  resetForm.value = {group: row.Group, strategy: 'end', timestamp: null, offset: '', topics: []}
+  const form = resetForm.value
+  submitReset.value = () => doReset(row, form)
   showReset.value = true
 }
 
-const doReset = async () => {
-  const f = resetForm.value
+const doReset = (row, form) => {
+  if (!showReset.value || resetForm.value !== form || !isCurrentGroup(row) || requests.write) return
+  const {strategy, timestamp, offset, topics} = form
   let value = 0
-  if (f.strategy === 'timestamp') {
-    if (!f.timestamp) {
+  if (strategy === 'timestamp') {
+    if (!Number.isSafeInteger(timestamp) || timestamp <= 0) {
       message.error(t('group.needTimestamp'), {duration: 5000})
       return
     }
-    value = Number(f.timestamp)
-  } else if (f.strategy === 'absolute') {
-    value = Number(f.offset || 0)
-  }
-  resetLoading.value = true
-  try {
-    const res = await ResetGroupOffsets(f.group, f.topics, f.strategy, value)
-    if (res.err !== "") {
-      message.error(res.err, {duration: 8000})
-    } else {
-      const count = res.result?.offsets?.length ?? 0
-      message.success(t('group.resetDone', {count}))
-      showReset.value = false
+    value = timestamp
+  } else if (strategy === 'absolute') {
+    // NInputNumber would normalize an out-of-range value on blur.
+    value = Number(offset)
+    if (!/^\d+$/.test(offset?.trim() ?? '') || !Number.isSafeInteger(value)) {
+      message.error(t('message.mustFill'), {duration: 5000})
+      return
     }
-  } catch (e) {
-    message.error(e.message, {duration: 5000})
-  } finally {
-    resetLoading.value = false
   }
+  if (topics.some(topic => !topic.trim())) {
+    message.error(t('message.mustFill'), {duration: 5000})
+    return
+  }
+  return runLatest('write', () => ResetGroupOffsets(row.Group, [...topics], strategy, value), res => {
+    const count = res.result?.offsets?.length ?? 0
+    message.success(t('group.resetDone', {count}))
+    showReset.value = false
+    submitReset.value = null
+  })
 }
 </script>
 

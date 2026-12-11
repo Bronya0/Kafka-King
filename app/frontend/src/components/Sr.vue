@@ -26,7 +26,7 @@
     </n-flex>
 
     <!-- 连接配置 -->
-    <n-form inline label-placement="top" label-width="auto" style="text-align: left;">
+    <n-form :disabled="restoring" inline label-placement="top" label-width="auto" style="text-align: left;">
       <n-form-item label="URL" path="url">
         <n-input v-model:value="srForm.url" placeholder="http://localhost:8081" style="width: 260px"/>
       </n-form-item>
@@ -40,7 +40,7 @@
         <n-switch v-model:value="srForm.skip_tls" :round="false" checked-value="true" unchecked-value="false"/>
       </n-form-item>
       <n-form-item>
-        <n-button type="primary" :loading="connecting" @click="connectSR" :render-icon="renderIcon(LinkOutlined)">
+        <n-button type="primary" :loading="restoring || connecting" :disabled="restoring || mutating" @click="connectSR" :render-icon="renderIcon(LinkOutlined)">
           {{ t('sr.connect') }}
         </n-button>
       </n-form-item>
@@ -48,7 +48,7 @@
 
     <!-- Subjects 列表 -->
     <n-flex align="center">
-      <n-button @click="getSubjects" :disabled="!connected" :render-icon="renderIcon(RefreshOutlined)">
+      <n-button @click="getSubjects" :disabled="!connected || connecting" :render-icon="renderIcon(RefreshOutlined)">
         {{ t('common.refresh') }}
       </n-button>
       <n-text>{{ t('common.count') }}：{{ subjects.length }}</n-text>
@@ -63,6 +63,20 @@
         :pagination="pagination"
     />
   </n-flex>
+
+  <n-modal v-model:show="showCompatibility" preset="dialog" :title="t('sr.setCompatibility')"
+           :closable="!mutating" :mask-closable="!mutating" :close-on-esc="!mutating">
+    <n-flex vertical>
+      <n-text>{{ compatibilitySubject }} — {{ currentCompatibility }}</n-text>
+      <n-select v-model:value="nextCompatibility" :options="compatOptions" :disabled="mutating"/>
+    </n-flex>
+    <template #action>
+      <n-button :disabled="mutating" @click="showCompatibility = false">{{ t('common.cancel') }}</n-button>
+      <n-button type="primary" :loading="mutating" :disabled="!nextCompatibility" @click="saveCompatibility">
+        {{ t('common.enter') }}
+      </n-button>
+    </template>
+  </n-modal>
 
   <!-- 版本抽屉 -->
   <n-drawer v-model:show="showDrawer" :width="720">
@@ -100,7 +114,7 @@
 </template>
 
 <script setup>
-import {computed, h, onMounted, ref} from "vue"
+import {computed, h, inject, onMounted, onUnmounted, ref, watch} from "vue"
 import {NButton, NButtonGroup, NDataTable, NIcon, NPopconfirm, NTag, NText, useMessage} from 'naive-ui'
 import {
   DeleteForeverTwotone,
@@ -121,17 +135,28 @@ import {
   SetSRCompatibility,
   SetSchemaRegistry,
 } from "../../wailsjs/go/service/Service"
-import {GetConfig, SaveConfig} from "../../wailsjs/go/config/AppConfig"
+import {GetConfig, SaveSchemaRegistry} from "../../wailsjs/go/config/AppConfig"
 
 const {t} = useI18n()
 const message = useMessage()
+const schemaRegistryReady = inject('schemaRegistryReady', async () => {})
 
 const connected = ref(false)
 const srUrl = ref('')
 const connecting = ref(false)
+const restoring = ref(true)
 const srForm = ref({url: '', user: '', pass: '', skip_tls: 'false'})
 
 const subjects = ref([])
+const mutating = ref(false)
+const showCompatibility = ref(false)
+const compatibilitySubject = ref('')
+const currentCompatibility = ref('')
+const nextCompatibility = ref(null)
+let registryVersion = 0
+let subjectsRead = 0
+let versionsRead = 0
+let schemaRead = 0
 const showDrawer = ref(false)
 const activeSubject = ref('')
 const activeVersion = ref(null)
@@ -163,62 +188,101 @@ const formatSchema = computed(() => {
 
 const compatOptions = [
   'NONE', 'BACKWARD', 'BACKWARD_TRANSITIVE', 'FORWARD', 'FORWARD_TRANSITIVE', 'FULL', 'FULL_TRANSITIVE',
-]
+].map(level => ({label: level, value: level}))
+const ready = () => connected.value && !connecting.value && !restoring.value
+const currentSubject = row => ready() && subjects.value.includes(row)
 
-const viewVersions = async (row) => {
-  activeSubject.value = row.subject
-  const res = await GetSRSubjectVersions(row.subject)
-  if (res.err !== "") {
-    message.error(res.err, {duration: 5000})
-    return
-  }
-  versions.value = res.result.versions || []
-  activeVersion.value = versions.value.length ? versions.value[versions.value.length - 1] : null
+watch(activeVersion, () => {
+  ++schemaRead
   schemaInfo.value = null
-  if (activeVersion.value !== null) {
-    await loadSchema()
+}, {flush: 'sync'})
+
+const loadVersions = async subject => {
+  const version = registryVersion
+  const request = ++versionsRead
+  ++schemaRead
+  showDrawer.value = false
+  activeSubject.value = ''
+  activeVersion.value = null
+  versions.value = []
+  try {
+    const res = await GetSRSubjectVersions(subject)
+    if (version !== registryVersion || request !== versionsRead) return
+    if (res.err) throw new Error(res.err)
+    activeSubject.value = subject
+    versions.value = res.result.versions || []
+    activeVersion.value = versions.value.at(-1) ?? null
+    showDrawer.value = true
+    if (activeVersion.value !== null) await loadSchema()
+  } catch (error) {
+    if (version === registryVersion && request === versionsRead) message.error(error?.message ?? String(error), {duration: 5000})
   }
-  showDrawer.value = true
 }
+
+const viewVersions = row => { if (currentSubject(row)) return loadVersions(row.subject) }
 
 const loadSchema = async () => {
-  const res = await GetSRSchema(activeSubject.value, activeVersion.value)
-  if (res.err !== "") {
-    message.error(res.err, {duration: 5000})
-    return
+  const {value: subject} = activeSubject
+  const {value: active} = activeVersion
+  if (!ready() || !subject || active === null) return
+  const version = registryVersion
+  const request = ++schemaRead
+  schemaInfo.value = null
+  try {
+    const res = await GetSRSchema(subject, active)
+    if (version !== registryVersion || request !== schemaRead) return
+    if (res.err) throw new Error(res.err)
+    schemaInfo.value = res.result
+  } catch (error) {
+    if (version === registryVersion && request === schemaRead) message.error(error?.message ?? String(error), {duration: 5000})
   }
-  schemaInfo.value = res.result
 }
 
-const deleteVersion = async () => {
-  const res = await DeleteSRSchemaVersion(activeSubject.value, activeVersion.value)
-  if (res.err !== "") {
-    message.error(res.err, {duration: 5000})
-    return
+const mutateRegistry = async (operation, successKey, after = () => {}) => {
+  if (!ready() || mutating.value) return false
+  const version = registryVersion
+  mutating.value = true
+  try {
+    const res = await operation()
+    if (version !== registryVersion) return false
+    if (res.err) throw new Error(res.err)
+    message.success(t(successKey))
+    await after()
+    await getSubjects()
+    return true
+  } catch (error) {
+    if (version === registryVersion) message.error(error?.message ?? String(error), {duration: 5000})
+    return false
+  } finally {
+    if (version === registryVersion) mutating.value = false
   }
-  message.success(t('common.deleteFinish'))
-  await viewVersions({subject: activeSubject.value})
-  await getSubjects()
 }
 
-const deleteSubject = async (subject) => {
-  const res = await DeleteSRSubject(subject, false)
-  if (res.err !== "") {
-    message.error(res.err, {duration: 5000})
-    return
-  }
-  message.success(t('common.deleteFinish'))
-  await getSubjects()
+const deleteVersion = () => {
+  const subject = activeSubject.value
+  const version = activeVersion.value
+  if (!showDrawer.value || !subject || version === null) return false
+  return mutateRegistry(() => DeleteSRSchemaVersion(subject, version), 'common.deleteFinish', () => loadVersions(subject))
 }
 
-const setCompat = async (subject, level) => {
-  const res = await SetSRCompatibility(subject, level)
-  if (res.err !== "") {
-    message.error(res.err, {duration: 5000})
-    return
-  }
-  message.success(t('message.editOk'))
-  await getSubjects()
+const deleteSubject = row => {
+  if (!currentSubject(row)) return false
+  return mutateRegistry(() => DeleteSRSubject(row.subject, false), 'common.deleteFinish')
+}
+
+const editCompatibility = row => {
+  if (!currentSubject(row) || mutating.value) return
+  compatibilitySubject.value = row.subject
+  currentCompatibility.value = row.compatibility || 'N/A'
+  nextCompatibility.value = null // Displaying the effective/inherited value is not consent to write it back.
+  showCompatibility.value = true
+}
+
+const saveCompatibility = () => {
+  const subject = compatibilitySubject.value
+  const level = nextCompatibility.value
+  if (!showCompatibility.value || !subject || !compatOptions.some(o => o.value === level)) return false
+  return mutateRegistry(() => SetSRCompatibility(subject, level), 'message.editOk', () => { showCompatibility.value = false })
 }
 
 const columns = [
@@ -242,7 +306,7 @@ const columns = [
               onClick: () => viewVersions(row),
             }, {default: () => t('sr.versions'), icon: () => h(NIcon, null, {default: () => h(VisibilityOutlined)})}),
             h(NPopconfirm, {
-              onPositiveClick: () => deleteSubject(row.subject),
+              onPositiveClick: () => deleteSubject(row),
             }, {
               trigger: () => h(NButton, {strong: true, secondary: true, type: 'error'},
                   {default: () => t('common.delete'), icon: () => h(NIcon, null, {default: () => h(DeleteForeverTwotone)})}),
@@ -258,44 +322,60 @@ const columns = [
     width: 60,
     render: (row) => h(NButton, {
       strong: true, secondary: true,
-      onClick: () => setCompat(row.subject, row.compatibility || 'BACKWARD'),
-    }, {default: () => t('sr.cycleCompatibility'), icon: () => h(NIcon, null, {default: () => h(MoreVertFilled)})}),
+      onClick: () => editCompatibility(row),
+    }, {default: () => t('sr.setCompatibility'), icon: () => h(NIcon, null, {default: () => h(MoreVertFilled)})}),
   },
 ]
 
 const getSubjects = async () => {
-  const res = await GetSRSubjects()
-  if (res.err !== "") {
-    message.error(res.err, {duration: 5000})
-    return
+  const version = registryVersion
+  const request = ++subjectsRead
+  try {
+    const res = await GetSRSubjects()
+    if (version !== registryVersion || request !== subjectsRead) return
+    if (res.err) throw new Error(res.err)
+    subjects.value = (res.results || []).sort((a, b) => a.subject.localeCompare(b.subject))
+  } catch (error) {
+    if (version === registryVersion && request === subjectsRead) message.error(error?.message ?? String(error), {duration: 5000})
   }
-  subjects.value = (res.results || []).sort((a, b) => a.subject > b.subject ? 1 : -1)
 }
 
 const connectSR = async () => {
-  if (!srForm.value.url) {
+  if (restoring.value || connecting.value || mutating.value) return
+
+  const settings = {...srForm.value, url: srForm.value.url?.trim() || ''}
+  if (!settings.url) {
     message.error(t('sr.urlRequired'), {duration: 5000})
     return
   }
+  ++registryVersion
   connecting.value = true
+  showCompatibility.value = showDrawer.value = false
+  activeSubject.value = ''
+  activeVersion.value = null
   try {
-    const res = await SetSchemaRegistry(
-        srForm.value.url, srForm.value.user, srForm.value.pass, srForm.value.skip_tls === 'true')
-    if (res.err !== "") {
+    const res = await SetSchemaRegistry(settings.url, settings.user, settings.pass, settings.skip_tls === 'true')
+    if (res.err) {
       message.error(res.err, {duration: 5000})
       return
     }
-    const config = await GetConfig()
-    config.schema_registry = {
-      url: srForm.value.url,
-      user: srForm.value.user,
-      pass: srForm.value.pass,
-      skip_tls: srForm.value.skip_tls,
+
+    // The old Registry's subjects cannot be acted on through the newly connected client.
+    subjects.value = []
+    // A live connection and saving it for the next startup can succeed independently.
+    let saveError
+    try {
+      saveError = await SaveSchemaRegistry(settings)
+    } catch (error) {
+      saveError = error?.message ?? String(error)
     }
-    await SaveConfig(config)
+    if (saveError) message.error(`${t('message.saveErr')}：${saveError}`, {duration: 5000})
+
     await refreshStatus()
-    await getSubjects()
-    message.success(t('message.connectSuccess'))
+    if (connected.value) await getSubjects()
+    if (!saveError) message.success(t('message.connectSuccess'))
+  } catch (error) {
+    message.error(error?.message ?? String(error), {duration: 5000})
   } finally {
     connecting.value = false
   }
@@ -303,37 +383,30 @@ const connectSR = async () => {
 
 const refreshStatus = async () => {
   const res = await GetSRStatus()
-  if (res.err === "") {
-    connected.value = res.result.connected
-    srUrl.value = res.result.url || ''
-  }
+  if (res.err) throw new Error(res.err)
+  connected.value = res.result.connected
+  srUrl.value = res.result.url || ''
 }
 
 onMounted(async () => {
-  // 从配置恢复 Schema Registry 连接
   try {
-    const config = await GetConfig()
-    if (config.schema_registry && config.schema_registry.url) {
+    await schemaRegistryReady()
+    const {schema_registry: settings} = await GetConfig()
+    if (settings?.url) {
       srForm.value = {
-        url: config.schema_registry.url || '',
-        user: config.schema_registry.user || '',
-        pass: config.schema_registry.pass || '',
-        skip_tls: config.schema_registry.skip_tls || 'false',
+        url: settings.url,
+        user: settings.user || '',
+        pass: settings.pass || '',
+        skip_tls: settings.skip_tls || 'false',
       }
-      const res = await SetSchemaRegistry(
-          srForm.value.url, srForm.value.user, srForm.value.pass, srForm.value.skip_tls === 'true')
-      if (res.err === "") {
-        connected.value = true
-        srUrl.value = srForm.value.url
-      }
-    } else {
-      await refreshStatus()
     }
-  } catch (e) {
-    console.error(e)
-  }
-  if (connected.value) {
-    await getSubjects()
+    await refreshStatus()
+    if (connected.value) await getSubjects()
+  } catch (error) {
+    message.error(error?.message ?? String(error), {duration: 5000})
+  } finally {
+    restoring.value = false
   }
 })
+onUnmounted(() => { ++registryVersion })
 </script>

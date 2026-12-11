@@ -19,7 +19,7 @@
   <n-flex vertical>
     <n-flex align="center">
       <h2>{{ t('topic.title') }}</h2>
-      <n-button @click="getData" text :render-icon="renderIcon(RefreshOutlined)">{{ t('common.refresh') }}</n-button>
+      <n-button @click="refreshData" text :render-icon="renderIcon(RefreshOutlined)">{{ t('common.refresh') }}</n-button>
       <n-text>{{ t('common.count') }}：{{ data?data.length:0 }}</n-text>
       <n-button @click="downloadAllDataCsv" :render-icon="renderIcon(DriveFileMoveTwotone)">{{ t('common.csv') }}
       </n-button>
@@ -41,8 +41,8 @@
               <n-input v-model:value="searchText" @keydown.enter="getData" :placeholder="t('topic.add_name')" clearable
                        style="width: 300px"/>
               <n-button @click="getData" :render-icon="renderIcon(SearchOutlined)"></n-button>
-              <n-button @click="showDrawer=true" :render-icon="renderIcon(AddFilled)">{{ t('topic.add') }}</n-button>
-              <n-button @click="getData" :render-icon="renderIcon(RefreshOutlined)">{{ t('common.read') }} Topic
+              <n-button :disabled="Boolean(requests.write)" @click="openAddTopic" :render-icon="renderIcon(AddFilled)">{{ t('topic.add') }}</n-button>
+              <n-button @click="refreshData" :render-icon="renderIcon(RefreshOutlined)">{{ t('common.read') }} Topic
               </n-button>
               <!--              <n-dropdown :options="group_data"  @select="getTopicsOffsets"><n-button :render-icon="renderIcon(RefreshOutlined)">刷新 Offsets</n-button></n-dropdown>-->
               <n-select
@@ -59,12 +59,15 @@
               </n-button>
             </n-flex>
             <n-data-table
-                :columns="refColumns(columns)"
-                :data="data"
+                :columns="topicColumns"
+                :data="pageData"
+                remote
+                allow-checking-not-loaded
+                @update:sorter="topicSorter = $event"
                 size="small"
                 :bordered="false"
                 striped
-                :pagination="pagination"
+                :pagination="topicPagination"
                 :row-key="rowKey"
                 v-model:checked-row-keys="selectedRowKeys"
             />
@@ -86,7 +89,7 @@
               <n-tag type="success">
                 {{ activeDetailTopic }}
               </n-tag>
-              <n-button :disabled="!activeDetailTopic" @click="showModal=true" :render-icon="renderIcon(AddFilled)">{{ t('topic.add_partition') }}
+              <n-button :disabled="!detailTopicRow || Boolean(requests.write)" @click="openAddPartition" :render-icon="renderIcon(AddFilled)">{{ t('topic.add_partition') }}
               </n-button>
               <n-select
                   v-model:value="selectedGroup"
@@ -105,8 +108,9 @@
             <n-data-table
                 :columns="refColumns(partitions_columns)"
                 :data="partitions_data"
+                :row-key="partitionRowKey"
                 :bordered="false"
-                :pagination="pagination"
+                :pagination="detailPagination"
             />
           </n-flex>
 
@@ -137,8 +141,9 @@
             <n-data-table
                 :columns="refColumns(config_columns)"
                 :data="config_data"
+                :row-key="configRowKey"
                 :bordered="false"
-                :pagination="pagination"
+                :pagination="detailPagination"
             />
           </n-flex>
         </n-tab-pane>
@@ -165,17 +170,11 @@
         </n-form-item>
 
         <n-form-item :label="t('topic.partition')" path="partitions">
-          <n-input-number
-              v-model:value="topic_add.partitions"
-              :min="1"
-          />
+          <n-input v-model:value="topic_add.partitions" :input-props="{ inputmode: 'numeric' }"/>
         </n-form-item>
 
         <n-form-item :label="t('topic.replication_factor')+' (cluster should be at least 2)'" path="replicationFactor">
-          <n-input-number
-              v-model:value="topic_add.replication_factor"
-              :min="1"
-          />
+          <n-input v-model:value="topic_add.replication_factor" :input-props="{ inputmode: 'numeric' }"/>
         </n-form-item>
 
         <n-form-item :label="t('topic.viewConfig')" path="config">
@@ -192,7 +191,7 @@
       <template #footer>
         <n-space>
           <n-button @click="showDrawer = false">{{ t('common.cancel') }}</n-button>
-          <n-button :loading="loading" type="primary" @click="addTopic">{{ t('common.enter') }}</n-button>
+          <n-button :loading="Boolean(requests.write)" type="primary" :onClick="submitters.create">{{ t('common.enter') }}</n-button>
         </n-space>
       </template>
     </n-drawer-content>
@@ -203,14 +202,17 @@
         label-placement="top"
         style="text-align: left;"
     >
+      <n-form-item label="Topic">
+        <n-tag type="info">{{ activeDetailTopic }}</n-tag>
+      </n-form-item>
       <n-form-item :label="t('topic.add_partition_count')" path="addPartitionNum">
-        <n-input-number v-model:value="addPartitionNum" :min="1" :placeholder="t('topic.add_partition_count')"
+        <n-input v-model:value="addPartitionNum" :input-props="{ inputmode: 'numeric' }" :placeholder="t('topic.add_partition_count')"
                         :style="{ maxWidth: '120px' }"/>
       </n-form-item>
       <n-flex>
 
         <n-button @click="showModal = false">{{ t('common.cancel') }}</n-button>
-        <n-button type="primary" @click="addTopicPartition">{{ t('common.enter') }}</n-button>
+        <n-button type="primary" :loading="Boolean(requests.write)" :onClick="submitters.partition">{{ t('common.enter') }}</n-button>
       </n-flex>
     </n-form>
 
@@ -228,13 +230,13 @@
         </n-switch>
       </n-form-item>
       <n-form-item v-if="!deleteRecordsForm.all" :label="t('topic.deleteRecordsOffset')">
-        <n-input-number v-model:value="deleteRecordsForm.offset" :min="0" style="width: 260px"/>
+        <n-input v-model:value="deleteRecordsForm.offset" :input-props="{ inputmode: 'numeric' }" style="width: 260px"/>
       </n-form-item>
       <n-text type="error">{{ t('topic.deleteRecordsWarning') }}</n-text>
     </n-form>
     <template #action>
       <n-button @click="showDeleteRecords = false">{{ t('common.cancel') }}</n-button>
-      <n-button type="error" :loading="deleteRecordsLoading" @click="doDeleteRecords">{{ t('common.enter') }}</n-button>
+      <n-button type="error" :loading="Boolean(requests.write)" :onClick="submitters.records">{{ t('common.enter') }}</n-button>
     </template>
   </n-modal>
 
@@ -250,15 +252,15 @@
     </n-form>
     <template #action>
       <n-button @click="showReassign = false">{{ t('common.cancel') }}</n-button>
-      <n-button type="primary" :loading="reassignLoading" @click="doReassign">{{ t('common.enter') }}</n-button>
+      <n-button type="primary" :loading="Boolean(requests.write)" :onClick="submitters.reassign">{{ t('common.enter') }}</n-button>
     </template>
   </n-modal>
 
 </template>
 <script setup>
-import {h, onMounted, ref} from "vue";
-import emitter, { setConnectName, getConnectName } from "../utils/eventBus";
-import {NButton, NDataTable, NDropdown, NIcon, NInput, NInputNumber, NModal, NTag, NText, useDialog, useMessage} from 'naive-ui'
+import {computed, h, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowReactive, shallowRef, watch} from "vue";
+import emitter, {getConnectName} from "../utils/eventBus";
+import {NButton, NDataTable, NDropdown, NIcon, NInput, NModal, NTag, NText, useDialog, useMessage} from 'naive-ui'
 import {
   AddFilled,
   AddRoadOutlined,
@@ -273,7 +275,7 @@ import {
   createCsvContent,
   download_file,
   getCurrentDateTime,
-  isValidJson, refColumns,
+  refColumns,
   renderIcon,
   renderSelect
 } from "../utils/common";
@@ -293,137 +295,239 @@ import ShowOrEdit from "../common/ShowOrEdit.vue";
 import {useI18n} from "vue-i18n";
 
 const {t} = useI18n()
-
-const config_data = ref([])
-const partitions_data = ref([])
-const group_data = ref([])
-const offsets = ref({
-  start_map: {},
-  end_map: {},
-  commit_map: {},
-})
-const activeTab = ref('Topic');
-const selectedGroup = ref();
-const loading = ref(false)
-const data = ref([])
-let currentConnectName = ''
-const topic_add = ref({
-  topics: [],
-  partitions: 1,
-  replication_factor: 1,
-  configs: ""
-})
-const rowKey = (row) => row['topic']
-const selectedRowKeys = ref([]);
-
 const message = useMessage()
 const dialog = useDialog()
 
-const searchText = ref("");
-const configSearchText = ref("");
-const activeDetailTopic = ref("");
-const activeConfigTopic = ref("");
+const topics = shallowRef([])
+const configs = shallowRef([])
+const group_data = shallowRef([])
+const offsets = shallowReactive(new Map())
+const activeTab = ref('Topic')
+const selectedGroup = ref(null)
+const selectedRowKeys = ref([])
+const searchText = ref('')
+const configSearchText = ref('')
+const activeDetailTopic = ref('')
+const activeConfigTopic = ref('')
+const configEditEpoch = ref(0)
+const topicSorter = shallowRef(null)
+const rowKey = row => row.topic
+const partitionRowKey = row => row.partition
+const configRowKey = row => row.Name
+const partitionRows = row => row?.partitions ?? []
+const topicByName = name => topics.value.find(row => row.topic === name)
+const detailTopicRow = computed(() => topicByName(activeDetailTopic.value))
+const filteredTopics = computed(() => searchText.value
+    ? topics.value.filter(row => row.topic.includes(searchText.value)) : topics.value)
+const data = computed(() => filteredTopics.value.map(source => ({
+  ...source, ...offsets.get(source.topic)?.summary, source,
+})))
+const partitions_data = computed(() => {
+  const partitionOffsets = offsets.get(activeDetailTopic.value)?.byPartition
+  return [...partitionRows(detailTopicRow.value)].sort((a, b) => a.partition - b.partition)
+      .map(partition => ({...partition, ...partitionOffsets?.get(partition.partition)}))
+})
+const config_data = computed(() => configSearchText.value
+    ? configs.value.filter(row => row.Name.includes(configSearchText.value)) : configs.value)
+
+const emptyTopicForm = () => ({topics: [], partitions: '1', replication_factor: '1', configs: ''})
+const topic_add = ref(emptyTopicForm())
 const showDrawer = ref(false)
 const showModal = ref(false)
-const addPartitionNum = ref(1)
+const addPartitionNum = ref('1')
+const showDeleteRecords = ref(false)
+const deleteRecordsForm = ref({topic: '', offset: '', all: false})
+const showReassign = ref(false)
+const reassignForm = ref({topic: '', json: '{}'})
+let deleteDialog = null
+const submitters = shallowReactive({create: null, partition: null, records: null, reassign: null})
+let pageActive = true
 
-const selectNode = async (node) => {
-  currentConnectName = node?.name || ''
-  setConnectName(currentConnectName)
-  config_data.value = []
-  partitions_data.value = []
-  group_data.value = []
-  selectedRowKeys.value = []
-  data.value = []
-  offsets.value = {
-    start_map: {},
-    end_map: {},
-    commit_map: {},
-  }
-  topic_add.value = {
-    topics: [],
-    partitions: 1,
-    replication_factor: 1,
-    configs: ""
-  }
+const requests = shallowReactive({topics: null, groups: null, config: null, offsets: null, write: null})
+const loading = computed(() => Object.values(requests).some(Boolean))
 
-  selectedGroup.value = null
-  activeDetailTopic.value = ''
-  activeConfigTopic.value = ''
-  loading.value = false
-  showDrawer.value = false
-  showModal.value = false
-  addPartitionNum.value = 1
-  searchText.value = ""
-  configSearchText.value = ""
-
-  await getData()
-  await getGroups()
-}
-
-onMounted(() => {
-  emitter.on('selectNode', selectNode)
-  getData()
-  getGroups()
-})
-
-// 读取topic及分区信息
-const getData = async () => {
-  loading.value = true
+// Switching clusters clears every channel. A superseded reply must not update
+// data, report an error, or turn off a newer request's loading indicator.
+const runLatest = async (kind, invoke, apply, onError) => {
+  const token = requests[kind] = Symbol()
   try {
-    const res = await GetTopics(true)
-    if (res.err !== "") {
-      message.error(res.err, {duration:  5000})
-    } else {
-      // 排序
-      if (res.results) {
-        res.results.sort((a, b) => a['topic'] > b['topic'] ? 1 : -1)
-        if (searchText.value !== "") {
-          // 模糊搜索
-          data.value = res.results.filter(item => item['topic'].includes(searchText.value))
-        } else {
-          data.value = res.results
-        }
-      } else {
-        data.value = []
-      }
-    }
+    const res = await invoke()
+    if (requests[kind] !== token) return
+    if (res.err) throw new Error(res.err)
+    apply(res)
   } catch (e) {
-    message.error(e.message, {duration:  5000})
+    if (requests[kind] !== token) return
+    onError?.()
+    message.error(e?.message ?? String(e), {duration: kind === 'write' ? 8000 : 5000})
+  } finally {
+    if (requests[kind] === token) requests[kind] = null
   }
-
-  loading.value = false
-
 }
 
 const pageKey = 'kafkaKing:topics:pageKey'
 const pagination = ref({
   page: 1,
-  pageSize: parseInt(localStorage.getItem(pageKey)) || 10,
+  pageSize: Number.parseInt(localStorage.getItem(pageKey)) || 10,
   showSizePicker: true,
   pageSizes: [5, 10, 15, 20, 25, 30, 40],
-  onChange: (page) => {
-    pagination.value.page = page
-  },
-  onUpdatePageSize: (pageSize) => {
+  onUpdatePage: page => { pagination.value.page = page },
+  onUpdatePageSize: pageSize => {
     pagination.value.pageSize = pageSize
     pagination.value.page = 1
-    localStorage.setItem(pageKey, pageSize.toString())
+    localStorage.setItem(pageKey, String(pageSize))
   },
 })
+const topicPagination = computed(() => ({...pagination.value, itemCount: data.value.length}))
+const detailPagination = computed(() => ({pageSize: pagination.value.pageSize}))
+const topicColumns = computed(() => refColumns(columns).map(column => column.sorter ? {
+  ...column,
+  sortOrder: topicSorter.value?.columnKey === column.key ? (topicSorter.value.order || false) : false,
+} : column))
 
-const downloadAllDataCsv = async () => {
-  let datas = {
-    "Config": [config_data, config_columns],
-    "Topic": [data, columns],
-    "Partition": [partitions_data, partitions_columns]
+const compareValues = (a, b) => {
+  if (a == null) return b == null ? 0 : -1
+  if (b == null) return 1
+  if (typeof a === 'number' && typeof b === 'number') return a - b
+  if (typeof a === 'string' && typeof b === 'string') return a.localeCompare(b)
+  return 0
+}
+// Use the same ordered page for rendering and offset requests. With local
+// Naive UI sorting, slicing the input array can select a different page.
+const pageData = computed(() => {
+  const {page, pageSize} = pagination.value
+  const sort = topicSorter.value
+  const rows = sort?.order ? [...data.value].sort((a, b) => {
+    const order = sort.order === 'ascend' ? 1 : -1
+    const compare = typeof sort.sorter === 'function'
+        ? sort.sorter(a, b) : compareValues(a[sort.columnKey], b[sort.columnKey])
+    return order * compare
+  }) : data.value
+  return rows.slice((page - 1) * pageSize, page * pageSize)
+})
+
+const isCurrentListTopic = source => pageActive && activeTab.value === 'Topic' &&
+    pageData.value.some(row => row.source === source)
+// Bind a confirmation to the particular form instance, not whichever form
+// happens to be open when an old button's leave transition finishes.
+const bindSubmit = (kind, run) => {
+  const submit = () => { if (submitters[kind] === submit) return run() }
+  submitters[kind] = submit
+}
+const closeTopicActions = () => {
+  const confirmation = deleteDialog
+  deleteDialog = null
+  if (confirmation) nextTick(() => confirmation.destroy())
+  submitters.partition = submitters.records = submitters.reassign = null
+  showDeleteRecords.value = showReassign.value = showModal.value = false
+}
+const closeCreateDrawer = () => {
+  showDrawer.value = false
+  submitters.create = null
+}
+const clearOffsets = () => {
+  requests.offsets = null
+  offsets.clear()
+}
+const clearConfig = () => {
+  requests.config = null
+  configs.value = []
+  configEditEpoch.value++
+}
+
+const getData = () => runLatest('topics', () => GetTopics(true), res => {
+  const oldDetail = detailTopicRow.value
+  const oldConfig = topicByName(activeConfigTopic.value)
+  closeTopicActions()
+  clearOffsets()
+  topics.value = [...(res.results ?? [])].sort((a, b) => a.topic.localeCompare(b.topic))
+  const lastPage = Math.max(1, Math.ceil(data.value.length / pagination.value.pageSize))
+  pagination.value.page = Math.min(pagination.value.page, lastPage)
+  const visible = new Set(filteredTopics.value.map(row => row.topic))
+  selectedRowKeys.value = selectedRowKeys.value.filter(name => visible.has(name))
+  if (!detailTopicRow.value || oldDetail?.ID !== detailTopicRow.value.ID) activeDetailTopic.value = ''
+  const config = topicByName(activeConfigTopic.value)
+  if (!config || oldConfig?.ID !== config.ID) {
+    activeConfigTopic.value = ''
+    clearConfig()
   }
-  const csvContent = createCsvContent(
-      datas[activeTab.value][0].value,
-      datas[activeTab.value][1],
-  )
+})
+const getGroups = () => runLatest('groups', GetGroups, res => {
+  group_data.value = (res.results ?? []).map(({Group, State, ProtocolType, Coordinator}) => ({
+    label: Group, value: Group, State, ProtocolType, Coordinator,
+  })).sort((a, b) => a.label.localeCompare(b.label))
+  if (selectedGroup.value && !group_data.value.some(group => group.value === selectedGroup.value)) {
+    selectedGroup.value = null
+  }
+})
+const refreshData = () => {
+  getData()
+  getGroups()
+}
 
-  download_file(csvContent, `${activeTab.value}-${getCurrentDateTime()}.csv`, 'text/csv;charset=utf-8;')
+const selectNode = () => {
+  for (const kind in requests) requests[kind] = null
+  closeTopicActions()
+  clearOffsets()
+  clearConfig()
+  topics.value = []
+  group_data.value = []
+  searchText.value = configSearchText.value = ''
+  selectedGroup.value = null
+  selectedRowKeys.value = []
+  activeDetailTopic.value = activeConfigTopic.value = ''
+  activeTab.value = 'Topic'
+  pagination.value.page = 1
+  closeCreateDrawer()
+  topic_add.value = emptyTopicForm()
+  refreshData()
+}
+
+watch(selectedGroup, clearOffsets, {flush: 'sync'})
+watch(searchText, () => {
+  selectedRowKeys.value = []
+  pagination.value.page = 1
+}, {flush: 'sync'})
+watch(() => [searchText.value, pagination.value.page, pagination.value.pageSize,
+  topicSorter.value, activeTab.value, selectedRowKeys.value], () => {
+  closeTopicActions()
+  requests.offsets = null
+}, {flush: 'sync'})
+watch([activeTab, configSearchText], () => {
+  configEditEpoch.value++
+  if (activeTab.value !== 'Topic') closeCreateDrawer()
+}, {flush: 'sync'})
+onMounted(() => {
+  emitter.on('selectNode', selectNode)
+  refreshData()
+})
+onActivated(() => {
+  if (!pageActive) {
+    pageActive = true
+    getGroups()
+  }
+})
+const deactivate = () => {
+  pageActive = false
+  closeTopicActions()
+  closeCreateDrawer()
+  requests.offsets = requests.config = null
+  configEditEpoch.value++
+}
+onDeactivated(deactivate)
+onBeforeUnmount(() => {
+  deactivate()
+  emitter.off('selectNode', selectNode)
+  for (const kind in requests) requests[kind] = null
+})
+
+const downloadAllDataCsv = () => {
+  const view = {
+    Config: [config_data, config_columns],
+    Topic: [data, columns],
+    Partition: [partitions_data, partitions_columns],
+  }[activeTab.value]
+  download_file(createCsvContent(view[0].value, view[1]),
+      `${activeTab.value}-${getCurrentDateTime()}.csv`, 'text/csv;charset=utf-8;')
 }
 
 const columns = [
@@ -434,10 +538,7 @@ const columns = [
     render: (row) => h(NText, {
       type: 'info',
       style: {cursor: 'pointer'},
-      onClick: async () => {
-        await getTopicConfig(row["topic"])
-        activeConfigTopic.value = row["topic"]
-      }
+      onClick: () => handleMenuSelect('viewConfig', row)
     }, {default: () => row['topic']}),
   },
   {
@@ -445,10 +546,7 @@ const columns = [
     render: (row) => h(NText, {
       type: 'info',
       style: {cursor: 'pointer'},
-      onClick: async () => {
-        await getTopicDetail(row["topic"])
-        activeDetailTopic.value = row["topic"]
-      }
+      onClick: () => handleMenuSelect('viewPartition', row)
     }, {default: () => row['partition_count']}),
   },
   {title: t('topic.replication_factor'), key: 'replication_factor',  width: 30},
@@ -486,26 +584,11 @@ const columns = [
     title: t('topic.lag'),
     key: 'lag',
     width: 50,
-
-
-    render: (row) => {
-      if (row.EndOffset != null && row.CommittedOffset != null) {
-        return row.EndOffset - row.CommittedOffset
-      }
-    },
-    sorter: (row1, row2) => {
-      const lag1 = row1.EndOffset != null && row1.CommittedOffset != null
-          ? row1.EndOffset - row1.CommittedOffset
-          : 0;
-      const lag2 = row2.EndOffset != null && row2.CommittedOffset != null
-          ? row2.EndOffset - row2.CommittedOffset
-          : 0;
-      return lag1 - lag2;
-    }
   },
   {
     title: t('common.action'),
     key: 'actions',
+    sorter: false,
     width: 80,  // 调整宽度以适应两个按钮
 
     render: (row) => {
@@ -542,27 +625,6 @@ const columns = [
 ]
 
 
-const handleMenuSelect = async (key, row) => {
-  const func = {
-    "viewProduce": viewProduce,
-    "viewConsumer": viewConsumer,
-    "viewOffset": viewOffset,
-    "viewConfig": viewConfig,
-    "viewPartition": viewPartition,
-    "deleteRecords": openDeleteRecords,
-    "reassign": openReassign,
-    "deleteTopic": deleteTopic,
-  }
-  loading.value = true
-  try {
-    await func[key](row)
-  } catch (e) {
-    message.error(e.message, {duration:  5000})
-  }
-  loading.value = false
-}
-
-
 const partitions_columns = [
   {title: 'ID', key: 'partition',  width: 10},
   {
@@ -588,13 +650,8 @@ const partitions_columns = [
   },
   {
     title: 'Lag',
-    key: '积压',
+    key: 'lag',
     width: 15,
-    render: (row) => {
-      if (row.EndOffset != null && row.CommittedOffset != null) {
-        return row.EndOffset - row.CommittedOffset
-      }
-    }
   },
   {title: 'LeaderID', key: 'leader',  width: 15},
   {title: 'LeaderEpoch', key: 'LeaderEpoch',  width: 15},
@@ -608,11 +665,12 @@ const config_columns = [
   {
     title: t('node.value'), key: 'Value',  width: 140,
     render: (row) => {
+      const topic = activeConfigTopic.value
+      const editEpoch = configEditEpoch.value
       return h(ShowOrEdit, {
-        value: row['Value'],
-        onUpdateValue(v) {
-          alterTopicConfig(activeConfigTopic.value, row['Name'], v)
-        }
+        key: editEpoch,
+        value: row.Value,
+        onUpdateValue: value => alterTopicConfig(row, topic, editEpoch, value),
       })
     }
   },
@@ -628,390 +686,249 @@ const config_columns = [
 ]
 
 
-const getTopicConfig = async (topic) => {
-  loading.value = true
-  try {
-    const res = await GetTopicConfig(topic)
-    if (res.err !== "") {
-      message.error(res.err, {duration:  5000})
-    } else {
-      // 排序
-      if (res.results) {
-        res.results.sort((a, b) => a["Name"] > b["Name"] ? 1 : -1)
-        if (configSearchText.value){
-          res.results = res.results.filter(item => item['Name'].includes(configSearchText.value))
+const getTopicConfig = topic => {
+  if (!topic || topic !== activeConfigTopic.value) return
+  return runLatest('config', () => GetTopicConfig(topic), res => {
+    configs.value = [...(res.results ?? [])].sort((a, b) => a.Name.localeCompare(b.Name))
+    configEditEpoch.value++
+  }, clearConfig)
+}
+
+const viewConfig = source => {
+  if (source.topic !== activeConfigTopic.value) {
+    clearConfig()
+    activeConfigTopic.value = source.topic
+    configSearchText.value = ''
+  }
+  activeTab.value = 'Config'
+  return getTopicConfig(source.topic)
+}
+const viewPartition = source => {
+  activeDetailTopic.value = source.topic
+  activeTab.value = 'Partition'
+}
+const openClient = (source, menu) => {
+  const connection = getConnectName()
+  if (connection) localStorage.setItem(`kafkaKing:${menu}:topic:${connection}`, source.topic)
+  emitter.emit('menu_select', menu)
+}
+const handleMenuSelect = (key, row) => {
+  const source = row.source
+  if (!isCurrentListTopic(source)) return
+  const actions = {
+    viewProduce: source => openClient(source, 'producer'),
+    viewConsumer: source => openClient(source, 'consumer'),
+    viewOffset: source => getOffsets([source.topic]),
+    viewConfig,
+    viewPartition,
+    deleteRecords: openDeleteRecords,
+    reassign: openReassign,
+    deleteTopic: confirmDelete,
+  }
+  return actions[key]?.(source)
+}
+
+const isOffset = value => Number.isSafeInteger(value) && value >= 0
+// Keep the literal text until submit. NInputNumber may round or clamp on blur.
+const parseInteger = (text, min = 0, max = Number.MAX_SAFE_INTEGER) => {
+  if (!/^\d+$/.test(text?.trim() ?? '')) return null
+  const value = Number(text)
+  return Number.isSafeInteger(value) && value >= min && value <= max ? value : null
+}
+const offsetsForTopic = (map, topic) => map && Object.prototype.hasOwnProperty.call(map, topic) ? map[topic] : null
+const readAt = (partitions, id) => {
+  const at = partitions?.[id]?.At
+  return isOffset(at) ? at : null
+}
+const sumOffsets = (partitions, key) => {
+  if (!partitions.length || partitions.some(row => row[key] == null)) return null
+  const total = partitions.reduce((sum, row) => sum + row[key], 0)
+  return isOffset(total) ? total : null
+}
+const getOffsets = names => {
+  if (!names.length) return // Passing [] to ListOffsets queries the entire cluster.
+  const group = selectedGroup.value
+  if (!group) {
+    message.warning(t('message.selectGroupFirst'))
+    return
+  }
+  return runLatest('offsets', () => GetTopicOffsets(names, group), ({result}) => {
+    for (const name of names) {
+      const starts = offsetsForTopic(result?.start_map, name)
+      const ends = offsetsForTopic(result?.end_map, name)
+      const commits = offsetsForTopic(result?.commit_map, name)
+      const partitions = new Set(partitionRows(topicByName(name)).map(row => row.partition))
+      // Include newly added partitions if the offset lookup saw them before
+      // our topic metadata was refreshed. Offset-fetch errors can use id -1.
+      for (const source of [starts, ends]) {
+        for (const id of Object.keys(source ?? {})) {
+          const partition = Number(id)
+          if (isOffset(partition)) partitions.add(partition)
         }
-        config_data.value = res.results
-      } else {
-        config_data.value = []
       }
-      activeTab.value = "Config"
+      const byPartition = new Map([...partitions].map(partition => {
+        const StartOffset = readAt(starts, partition)
+        const EndOffset = readAt(ends, partition)
+        const CommittedOffset = readAt(commits, partition)
+        // Kafka uses -1 for a missing commit. It is not offset zero. Clamp
+        // per partition so a commit beyond the end can't hide another's lag.
+        const lag = EndOffset == null || CommittedOffset == null ? null : Math.max(0, EndOffset - CommittedOffset)
+        return [partition, {StartOffset, EndOffset, CommittedOffset, lag}]
+      }))
+      const partitionOffsets = [...byPartition.values()]
+      const summary = Object.fromEntries(['StartOffset', 'EndOffset', 'CommittedOffset', 'lag']
+          .map(key => [key, sumOffsets(partitionOffsets, key)]))
+      offsets.set(name, {byPartition, summary})
     }
-  } catch (e) {
-    message.error(e.message, {duration:  5000})
+  }, () => { for (const name of names) offsets.delete(name) })
+}
+const getTopicsOffsets = () => {
+  if (!pageActive || activeTab.value !== 'Topic') return
+  const checked = new Set(selectedRowKeys.value)
+  const rows = checked.size ? data.value.filter(row => checked.has(row.topic)) : pageData.value
+  return getOffsets(rows.map(row => row.topic))
+}
+const getPartitionOffsets = () => {
+  if (pageActive && activeTab.value === 'Partition' && detailTopicRow.value) {
+    return getOffsets([detailTopicRow.value.topic])
   }
-  loading.value = false
-
 }
 
-const getTopicDetail = async (topic) => {
-  loading.value = true
-  try {
-    const row = data.value.find(item => item['topic'] === topic)
-    // topic 可能不在当前（被搜索过滤后的）列表里，避免 find 结果为 undefined 直接取属性
-    if (!row) {
-      message.warning(t('message.topicNotFound') || topic, {duration: 5000})
-      return
-    }
-    let partitions = row['partitions']
-    partitions.sort((a, b) => a['partition'] > b['partition'] ? 1 : -1)
-    // 给每个item添加topic属性，后面匹配会用到
-    partitions.forEach(item => item['topic'] = topic)
-    partitions_data.value = partitions
-    // 获取offsets
-    if (selectedRowKeys.value.length > 0) {
-      await getTopicsOffsets()
-    } else {
-      mergeOffsets()
-    }
-    activeTab.value = "Partition"
-    console.log(activeTab.value)
-  } catch (e) {
-    message.error(e.message, {duration:  5000})
-  } finally {
-    loading.value = false
-  }
-
+const refreshAfterWrite = (notify = false) => {
+  clearOffsets()
+  getData()
+  if (notify) emitter.emit('refreshTopic')
 }
-
-// 页面跳转，第二个参数是菜单key
-const viewProduce = async (row) => {
-  const cn = currentConnectName || getConnectName()
-  console.log('[Topics] write producer topic:', row.topic, 'connect:', cn)
-  if (cn) {
-    localStorage.setItem('kafkaKing:producer:topic:' + cn, row.topic)
-  }
-  emitter.emit('menu_select', "producer")
-}
-
-// 页面跳转，第二个参数是菜单key
-const viewConsumer = async (row) => {
-  const cn = currentConnectName || getConnectName()
-  console.log('[Topics] write consumer topic:', row.topic, 'connect:', cn)
-  if (cn) {
-    localStorage.setItem('kafkaKing:consumer:topic:' + cn, row.topic)
-  }
-  emitter.emit('menu_select', "consumer")
-}
-
-//  读取某topic的offset
-const viewOffset = async (row) => {
-  if (!selectedGroup.value) {
-    message.warning(t('message.selectGroupFirst'))
-    return
-  }
-  await getOffsets([row.topic], selectedGroup.value)
-}
-
-// 查看配置
-const viewConfig = async (row) => {
-  await getTopicConfig(row["topic"])
-  activeConfigTopic.value = row["topic"]
-}
-
-// 查看分区
-const viewPartition = async (row) => {
-  await getTopicDetail(row["topic"])
-  activeDetailTopic.value = row["topic"]
-}
-// 获取当页数据
-const getPage = (data_lst) => {
-  const start = (pagination.value.page - 1) * pagination.value.pageSize;
-  const end = start + pagination.value.pageSize;
-  return data_lst.slice(start, end)
-}
-
-const getTopicsOffsets = async () => {
-  if (!selectedGroup.value) {
-    message.warning(t('message.selectGroupFirst'))
-    return
-  }
-  const page_data = getPage(data.value)
-  const topics = page_data.map(item => item['topic'])
-  await getOffsets(topics, selectedGroup.value)
-}
-
-const getPartitionOffsets = async () => {
-  if (activeDetailTopic.value === "") {
-    message.warning(t('group.warn'))
-    return
-  }
-  if (!selectedGroup.value) {
-    message.warning(t('message.selectGroupFirst'))
-    return
-  }
-
-  await getOffsets([activeDetailTopic.value], selectedGroup.value)
-}
-
-const getOffsets = async (topics, key) => {
-  try {
-    loading.value = true
-    const res = await GetTopicOffsets(topics, key)
-    if (res.err !== "") {
-      message.error(res.err, {duration:  5000})
-    } else {
-      offsets.value.start_map = {...res.result.start_map}
-      offsets.value.end_map = {...res.result.end_map}
-      offsets.value.commit_map = {...res.result.commit_map}
-      mergeOffsets()
-    }
-  } catch (e) {
-    message.error(e.message, {duration:  5000})
-  }
-  loading.value = false
-
-}
-
-// 刷新topic和分区的offset
-const mergeOffsets = () => {
-  // 刷新topic 列表data，把offsets塞进去
-  for (const k in data.value) {
-    const v = data.value[k]
-    const topic = v['topic']
-    if (topic in offsets.value.start_map) {
-      v['StartOffset'] = addOffsets(offsets.value.start_map[topic])
-    }
-    if (topic in offsets.value.end_map) {
-      v['EndOffset'] = addOffsets(offsets.value.end_map[topic])
-    }
-    if (topic in offsets.value.commit_map) {
-      v['CommittedOffset'] = addOffsets(offsets.value.commit_map[topic])
-    }
-  }
-
-  for (const k in partitions_data.value) {
-    const v = partitions_data.value[k]
-    const topic = v['topic']
-    const partitions_num = v['partition']
-    if (topic in offsets.value.start_map && offsets.value.start_map[topic]?.[partitions_num]) {
-      v['StartOffset'] = offsets.value.start_map[topic][partitions_num]['At']
-    }
-    if (topic in offsets.value.end_map && offsets.value.end_map[topic]?.[partitions_num]) {
-      v['EndOffset'] = offsets.value.end_map[topic][partitions_num]['At']
-    }
-    if (topic in offsets.value.commit_map && offsets.value.commit_map[topic]?.[partitions_num]) {
-      v['CommittedOffset'] = offsets.value.commit_map[topic][partitions_num]['At']
-    }
-  }
-
-}
-
-const addOffsets = (item) => {
-
-  let count = 0;
-  for (const k in item) {
-    const at = item[k]['At']
-    if (at > 0) {
-      count += at
-    }
-  }
-  return count
-}
-
-const getGroups = async () => {
-  loading.value = true
-  try {
-    const res = await GetGroups()
-    if (res.err !== "") {
-      message.error(res.err, {duration:  5000})
-    } else {
-      if (res.results) {
-        let groups = []
-        for (const k in res.results) {
-          const data = res.results[k]
-          groups.push({
-            label: data['Group'],
-            value: data['Group'],
-            State: data['State'],
-            ProtocolType: data['ProtocolType'],
-            Coordinator: data['Coordinator'],
-          })
-        }
-        groups.sort((a, b) => a['label'] > b['label'] ? 1 : -1)
-        group_data.value = groups
-      }
-    }
-  } catch (e) {
-    message.error(e.message, {duration:  5000})
-  }
-  loading.value = false
-
-}
-
-const deleteTopic = async (row) => {
-  dialog.info({
-    title: 'Warning',
-    content: `${t('common.deleteOk')}  Topic: ${row.topic}`,
+const confirmDelete = source => {
+  if (requests.write) return
+  closeTopicActions()
+  let confirmed = false
+  const cancel = () => { if (deleteDialog === confirmation) deleteDialog = null }
+  const confirmation = dialog.warning({
+    title: t('common.delete'),
+    content: `${t('common.deleteOk')} Topic: ${source.topic}`,
     positiveText: t('common.enter'),
     negativeText: t('common.cancel'),
-    onPositiveClick: async () => {
-      await deleteTopicFunc(row.topic)
-    }
+    onNegativeClick: cancel,
+    onClose: cancel,
+    onEsc: cancel,
+    onMaskClick: cancel,
+    onAfterLeave: cancel,
+    onPositiveClick: () => {
+      if (confirmed || deleteDialog !== confirmation || !isCurrentListTopic(source) || requests.write) return
+      confirmed = true
+      return runLatest('write', () => DeleteTopic([source.topic]), () => {
+        message.success(t('common.deleteFinish'))
+        refreshAfterWrite(true)
+      })
+    },
+  })
+  deleteDialog = confirmation
+}
+
+const parseObject = text => {
+  try {
+    const value = JSON.parse(text)
+    return value !== null && typeof value === 'object' && !Array.isArray(value) ? value : null
+  } catch {
+    return null
+  }
+}
+const invalidInput = () => message.error(t('message.mustFill'), {duration: 5000})
+const invalidJson = () => message.error(t('topic.reassignInvalidJson'), {duration: 5000})
+
+const openAddTopic = () => {
+  if (!pageActive || activeTab.value !== 'Topic' || requests.write) return
+  bindSubmit('create', addTopic)
+  showDrawer.value = true
+}
+const addTopic = () => {
+  if (!pageActive || activeTab.value !== 'Topic' || !showDrawer.value || requests.write) return
+  const {topics: names, partitions, replication_factor, configs: text} = topic_add.value
+  const partitionCount = parseInteger(partitions, 1, 2147483647)
+  const replicas = parseInteger(replication_factor, 1, 32767)
+  if (!names.length || names.some(name => !name.trim()) || partitionCount === null || replicas === null) return invalidInput()
+  const config = text?.trim() ? parseObject(text) : {}
+  if (!config || Object.values(config).some(value => typeof value !== 'string')) return invalidJson()
+  return runLatest('write', () => CreateTopics([...names], partitionCount, replicas, config), () => {
+    message.success(t('message.addOk'))
+    closeCreateDrawer()
+    topic_add.value.topics = []
+    refreshAfterWrite(true)
   })
 }
-const deleteTopicFunc = async (topic) => {
-  loading.value = true
-  try {
-    const res = await DeleteTopic([topic])
-    if (res.err !== "") {
-      message.error(res.err, {duration:  5000})
-    } else {
-      message.success(t('common.deleteFinish'))
-      await getData()
-      emitter.emit('refreshTopic')
-    }
-  } catch (e) {
-    message.error(e.message, {duration:  5000})
-  }
-  loading.value = false
 
+const openAddPartition = () => {
+  if (!pageActive || activeTab.value !== 'Partition' || !detailTopicRow.value || requests.write) return
+  const source = detailTopicRow.value
+  bindSubmit('partition', () => addTopicPartition(source))
+  addPartitionNum.value = '1'
+  showModal.value = true
+}
+const addTopicPartition = source => {
+  if (!pageActive || activeTab.value !== 'Partition' || !showModal.value ||
+      detailTopicRow.value !== source || requests.write) return
+  const topic = source.topic
+  const count = parseInteger(addPartitionNum.value, 1, 2147483647)
+  if (count === null) return invalidInput()
+  return runLatest('write', () => CreatePartitions([topic], count), () => {
+    message.success(t('message.addOk'))
+    showModal.value = false
+    refreshAfterWrite(true)
+  })
 }
 
-const addTopic = async () => {
-  loading.value = true
-  try {
-    let configs = {}
-    if (isValidJson(topic_add.value.configs)) {
-      configs = JSON.parse(topic_add.value.configs)
-    }
-    const res = await CreateTopics(topic_add.value.topics, topic_add.value.partitions, topic_add.value.replication_factor, configs)
-    if (res.err !== "") {
-      message.error(res.err, {duration:5000})
-    } else {
-      message.success(t('message.addOk'))
-      showDrawer.value = false
-      topic_add.value.topics = []
-      await getData()
-      emitter.emit('refreshTopic')
-    }
-  } catch (e) {
-    message.error(e.message, {duration:5000})
-  }
-  loading.value = false
-
-}
-const addTopicPartition = async () => {
-  loading.value = true
-  try {
-    const res = await CreatePartitions([activeDetailTopic.value], addPartitionNum.value)
-    if (res.err !== "") {
-      message.error(res.err, {duration:5000})
-    } else {
-      message.success(t('message.addOk'))
-      await getData()
-    }
-  } catch (e) {
-    message.error(e.message, {duration:5000})
-  }
-  loading.value = false
-  showModal.value = false
-  await getTopicDetail(activeDetailTopic.value)
-
+const alterTopicConfig = (row, topic, editEpoch, value) => {
+  if (!pageActive || activeTab.value !== 'Config' || topic !== activeConfigTopic.value ||
+      editEpoch !== configEditEpoch.value || !config_data.value.includes(row) || requests.config || requests.write) return
+  return runLatest('write', () => AlterTopicConfig(topic, row.Name, value), () => {
+    message.success(t('message.editOk'))
+    if (topic === activeConfigTopic.value) getTopicConfig(topic)
+  })
 }
 
-const alterTopicConfig = async (topic, name, value) => {
-  loading.value = true
-  try {
-    const res = await AlterTopicConfig(topic, name, value)
-    if (res.err !== "") {
-      message.error(res.err, {duration:5000})
-    } else {
-      message.success(t('message.editOk'))
-      await getTopicConfig(activeConfigTopic.value)
-    }
-  } catch (e) {
-    message.error(e.message, {duration:5000})
-  }
-  loading.value = false
-
-}
-
-// ---- 清理消息（DeleteRecords）----
-const showDeleteRecords = ref(false)
-const deleteRecordsForm = ref({topic: '', offset: 0, all: true})
-const deleteRecordsLoading = ref(false)
-
-const openDeleteRecords = (row) => {
-  deleteRecordsForm.value = {topic: row.topic, offset: 0, all: true}
+const openDeleteRecords = source => {
+  if (requests.write) return
+  closeTopicActions()
+  bindSubmit('records', () => doDeleteRecords(source))
+  deleteRecordsForm.value = {topic: source.topic, offset: '', all: false}
   showDeleteRecords.value = true
 }
-
-const doDeleteRecords = async () => {
-  const f = deleteRecordsForm.value
-  deleteRecordsLoading.value = true
-  try {
-    const res = await DeleteRecords(f.topic, [], f.all ? -1 : Number(f.offset || 0))
-    if (res.err !== "") {
-      message.error(res.err, {duration: 8000})
-    } else {
-      message.success(t('topic.deleteRecordsDone'))
-      showDeleteRecords.value = false
-      await getData()
-    }
-  } catch (e) {
-    message.error(e.message, {duration: 5000})
-  } finally {
-    deleteRecordsLoading.value = false
-  }
+const doDeleteRecords = source => {
+  if (!showDeleteRecords.value || !isCurrentListTopic(source) || requests.write) return
+  const {all, offset} = deleteRecordsForm.value
+  const value = all ? -1 : parseInteger(offset)
+  if (value === null) return invalidInput()
+  return runLatest('write', () => DeleteRecords(source.topic, [], value), () => {
+    message.success(t('topic.deleteRecordsDone'))
+    showDeleteRecords.value = false
+    refreshAfterWrite()
+  })
 }
 
-// ---- 副本重分配 ----
-const showReassign = ref(false)
-const reassignForm = ref({topic: '', json: '{}'})
-const reassignLoading = ref(false)
-
-const openReassign = (row) => {
-  // 预填当前分区到副本的映射，方便修改
-  let prefilled = {}
-  try {
-    const detail = data.value.find(item => item['topic'] === row.topic)
-    if (detail && detail.partitions) {
-      for (const p of detail.partitions) {
-        prefilled[String(p.partition)] = p.replicas
-      }
-    }
-  } catch (_) {}
-  reassignForm.value = {
-    topic: row.topic,
-    json: JSON.stringify(prefilled, null, 2),
-  }
+const openReassign = source => {
+  if (requests.write) return
+  closeTopicActions()
+  bindSubmit('reassign', () => doReassign(source))
+  const prefilled = Object.fromEntries(partitionRows(source).filter(p => p.replicas?.length)
+      .map(p => [p.partition, p.replicas]))
+  reassignForm.value = {topic: source.topic, json: JSON.stringify(prefilled, null, 2)}
   showReassign.value = true
 }
-
-const doReassign = async () => {
-  const f = reassignForm.value
-  let assignments
-  try {
-    assignments = JSON.parse(f.json)
-  } catch (e) {
-    message.error(t('topic.reassignInvalidJson'), {duration: 5000})
-    return
+const doReassign = source => {
+  if (!showReassign.value || !isCurrentListTopic(source) || requests.write) return
+  const assignments = parseObject(reassignForm.value.json)
+  const validPartitions = new Set(partitionRows(source).map(p => String(p.partition)))
+  if (!assignments || !Object.keys(assignments).length || Object.entries(assignments).some(([p, replicas]) =>
+      !validPartitions.has(p) || (replicas !== null && (!Array.isArray(replicas) ||
+          replicas.some(id => !isOffset(id) || id > 2147483647) || new Set(replicas).size !== replicas.length)))) {
+    return invalidJson()
   }
-  reassignLoading.value = true
-  try {
-    const res = await AlterPartitionReassignments(f.topic, assignments)
-    if (res.err !== "") {
-      message.error(res.err, {duration: 8000})
-    } else {
-      message.success(t('topic.reassignDone'))
-      showReassign.value = false
-    }
-  } catch (e) {
-    message.error(e.message, {duration: 5000})
-  } finally {
-    reassignLoading.value = false
-  }
+  return runLatest('write', () => AlterPartitionReassignments(source.topic, assignments), () => {
+    message.success(t('topic.reassignDone'))
+    showReassign.value = false
+    refreshAfterWrite()
+  })
 }
 </script>
 

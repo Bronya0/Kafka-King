@@ -180,7 +180,7 @@ export default {
         "maxCache": "Max:",
         "cacheTooltip": "Count max: {count} | Memory max: {size}",
         "startOffset": "Start Offset",
-        "startOffsetTip": "Consume from this offset on every partition (overrides position/time)",
+        "startOffsetTip": "Starting offset on each partition (including 0). Overrides committed offsets, position, and time.",
         "localSearch": "local search",
         "regex": "regex",
         "keyword": "keyword",
@@ -189,7 +189,7 @@ export default {
         "hideAdvanced": "Hide advanced options",
         "stopAll": "Stop All",
         "replay": "Replay",
-        "replayTip": "Replay {count} messages (as shown in the table) to the target topic",
+        "replayTip": "Replay this snapshot of {count} messages to the target topic using the displayed Key/Value text.",
         "replayTarget": "Target topic",
         "replayEmpty": "No messages to replay",
         "replayDone": "Replayed {count} messages"

@@ -42,12 +42,19 @@ type autoTopicPartitioner struct {
 }
 
 func (p *autoTopicPartitioner) Partition(r *kgo.Record, numPartitions int) int {
-	if r.Partition >= 0 && int(r.Partition) < numPartitions {
+	if r.Partition >= 0 {
 		return int(r.Partition)
 	}
 	return p.fallback.Partition(r, numPartitions)
 }
 
 func (p *autoTopicPartitioner) RequiresConsistency(r *kgo.Record) bool {
-	return p.fallback.RequiresConsistency(r)
+	// 显式分区是实际 ID，而不是当前可写分区列表里的索引。
+	return r.Partition >= 0 || p.fallback.RequiresConsistency(r)
+}
+
+func (p *autoTopicPartitioner) OnNewBatch() {
+	if fallback, ok := p.fallback.(kgo.TopicPartitionerOnNewBatch); ok {
+		fallback.OnNewBatch()
+	}
 }

@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"strings"
 	"time"
 
@@ -61,15 +62,12 @@ type streamEndEvent struct {
 	ID string `json:"id"`
 }
 
-// testEventHook 测试钩子：非 nil 时事件不发送给 Wails 前端，而是交给测试收集。
-var testEventHook func(name string, data any)
-
 // emitEvent 安全地向 Wails 前端发送事件。
 // 在非 Wails 环境（单元测试）下 EventsEmit 会 panic，这里统一 recover，
 // 并在有测试钩子时转发给测试。
 func (k *Service) emitEvent(name string, data any) {
-	if testEventHook != nil {
-		testEventHook(name, data)
+	if k.eventHook != nil {
+		k.eventHook(name, data)
 		return
 	}
 	defer func() { _ = recover() }() // 非运行时 context 下忽略 panic
@@ -136,7 +134,7 @@ func (k *Service) stopStreamInstance(s *StreamInstance) {
 
 // StartStreamConsumer 启动一路流式消费。
 // streamID 由前端生成；为空则自动生成。相同 ID 的已有流会被先停止（替换语义）。
-// startOffset > 0 时按该 offset 起始（对所有分区生效），优先级高于 isLatest/startTimestamp。
+// startOffset >= 0 时从该 offset 开始，覆盖首次分配时的提交位置；-1 表示未指定。
 func (k *Service) StartStreamConsumer(streamID string, topic string, group string, num int, timeout int, decompress string, isolationLevel string, isCommit bool, isLatest bool, startTimestamp int, startOffset int64, decode string) *types.ResultResp {
 	result := &types.ResultResp{}
 
@@ -146,34 +144,26 @@ func (k *Service) StartStreamConsumer(streamID string, topic string, group strin
 		num = streamBatchSize
 	}
 
-	if k.adminClient() == nil {
-		result.Err = common.PleaseSelectErr
-		return result
-	}
 	if topic == "" {
 		result.Err = "topic is required"
 		return result
 	}
-	if group == "__kafka_king_auto_generate__" {
-		group = ""
-	}
+	group = normalizeConsumerGroup(group)
 	if streamID == "" {
 		streamID = uuid.NewString()
 	}
 
-	// 替换同 ID 的旧流
+	// 检查连接和创建消费客户端共用同一把锁，避免与切换集群竞争。
 	k.mutex.Lock()
-	old, hadOld := k.streams[streamID]
-	if hadOld {
-		delete(k.streams, streamID)
+	if k.kac == nil {
+		k.mutex.Unlock()
+		result.Err = common.PleaseSelectErr
+		return result
 	}
-
+	old, hadOld := k.streams[streamID]
 	cl, err := k.newConsumerClient(topic, group, isolationLevel, isLatest, startTimestamp, startOffset)
 	if err != nil {
 		k.mutex.Unlock()
-		if hadOld {
-			k.stopStreamInstance(old)
-		}
 		result.Err = "Consumer Error：" + err.Error()
 		return result
 	}
@@ -193,13 +183,12 @@ func (k *Service) StartStreamConsumer(streamID string, topic string, group strin
 		k.stopStreamInstance(old)
 	}
 
-	go k.streamLoop(inst, streamCtx, num, timeout, decompress, decode, isCommit)
-
 	k.emitEvent("consumer-start", map[string]any{
 		"id":    streamID,
 		"topic": topic,
 		"group": group,
 	})
+	go k.streamLoop(inst, streamCtx, num, timeout, decompress, decode, isCommit)
 	result.Result = map[string]any{"id": streamID}
 	return result
 }
@@ -220,11 +209,13 @@ func (k *Service) streamLoop(inst *StreamInstance, streamCtx context.Context, nu
 		inst.ended = true
 		k.mutex.Unlock()
 		if !already {
+			inst.cancel()
+			inst.client.Close()
 			k.emitEvent("consumer-end", streamEndEvent{ID: inst.ID})
 		}
 	}()
 
-	if timeout <= 0 {
+	if timeout <= 0 || time.Duration(timeout) > math.MaxInt64/time.Second {
 		timeout = 5
 	}
 
@@ -270,8 +261,10 @@ func (k *Service) streamLoop(inst *StreamInstance, streamCtx context.Context, nu
 				}
 				row, err := k.buildMessageRow(v, decompress, decode)
 				if err != nil {
-					log.Printf("stream consumer %s build row failed for offset %d: %v", inst.ID, v.Offset, err)
-					continue
+					// Failing a batch must not silently commit offsets of unreadable records.
+					k.emitEvent("consumer-err", streamErrEvent{ID: inst.ID,
+						Err: fmt.Sprintf("Failed to decode %s-%d at offset %d: %v", v.Topic, v.Partition, v.Offset, err)})
+					return
 				}
 				rows = append(rows, row)
 			}
@@ -282,7 +275,9 @@ func (k *Service) streamLoop(inst *StreamInstance, streamCtx context.Context, nu
 				// 提交跟随 streamCtx：停流时取消；单次提交限制 15s，避免 broker 不可达时无限重试
 				commitCtx, commitCancel := context.WithTimeout(streamCtx, 15*time.Second)
 				if err := inst.client.CommitUncommittedOffsets(commitCtx); err != nil {
-					log.Printf("stream consumer %s commit offsets failed: %v", inst.ID, err)
+					if streamCtx.Err() == nil {
+						k.emitEvent("consumer-err", streamErrEvent{ID: inst.ID, Err: "Failed to submit offsets: " + err.Error()})
+					}
 				}
 				commitCancel()
 			}
@@ -333,13 +328,16 @@ func (k *Service) buildMessageRow(v *kgo.Record, decompress string, decode strin
 func (k *Service) CloseAllStreams() {
 	k.mutex.Lock()
 	defer k.mutex.Unlock()
-	k.stopAllStreamsLocked()
+	k.stopStreamsLocked("")
 }
 
-// stopAllStreamsLocked 在已持有 k.mutex 时停止全部流。
-func (k *Service) stopAllStreamsLocked() {
+// stopStreamsLocked 在已持有 k.mutex 时停止指定消费组的流；group 为空时停止全部。
+func (k *Service) stopStreamsLocked(group string) {
 	streams := make([]*StreamInstance, 0, len(k.streams))
 	for key, s := range k.streams {
+		if group != "" && (s.client == nil || s.client.OptValue(kgo.ConsumerGroup) != group) {
+			continue
+		}
 		streams = append(streams, s)
 		delete(k.streams, key)
 	}

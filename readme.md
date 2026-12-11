@@ -75,9 +75,10 @@ Message viewing interface.
 
 
 # Participate in development
-Install golang, node.js, npm, and run `go install github.com/wailsapp/wails/v2/cmd/wails@latest` to install Wails CLI.
-```
+Install Go 1.26 or later, Node.js, and npm. The Wails CLI version should match the Wails dependency in `app/go.mod`.
+```bash
 cd app
+go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.1
 wails dev
 ```
 

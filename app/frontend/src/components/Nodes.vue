@@ -24,7 +24,7 @@
       <n-button @click="downloadAllDataCsv" :render-icon="renderIcon(DriveFileMoveTwotone)">{{ t('common.csv') }}
       </n-button>
     </n-flex>
-    <n-spin :show="loading" description="loading...">
+    <n-spin :show="loading || quotaReading" description="loading...">
       <n-tabs type="line" animated v-model:value="activeTab">
         <n-tab-pane name="Broker">
           <template #tab>
@@ -140,14 +140,15 @@
 
 </template>
 <script setup>
-import {h, onMounted, ref} from "vue";
+import {h, onMounted, onUnmounted, ref} from "vue";
 import emitter from "../utils/eventBus";
-import {NButton, NDataTable, NIcon, NInput, NInputNumber, NModal, NSelect, NTag, NText, useMessage} from 'naive-ui'
+import {NButton, NDataTable, NIcon, NInput, NInputNumber, NModal, NPopconfirm, NSelect, NTag, NText, useMessage} from 'naive-ui'
 import {createCsvContent, download_file, getCurrentDateTime, refColumns, renderIcon} from "../utils/common";
 import {AddFilled, DeleteOutlineTwotone, DriveFileMoveTwotone, RefreshOutlined, SettingsTwotone} from "@vicons/material";
 import {
   AlterNodeConfig,
   AlterQuota,
+  AlterQuotaEntity,
   GetBrokerConfig,
   GetBrokers,
   GetLogDirs,
@@ -167,7 +168,10 @@ const activeTab = ref('Broker');
 const activeConfigNode = ref('');
 const loading = ref(false)
 
-const selectNode = async (node) => {
+const selectNode = async () => {
+  ++connectionVersion
+  ++quotaRequest
+  showQuotaModal.value = quotaLoading.value = quotaReading.value = false
   config_data.value = []
   data.value = []
   logdir_data.value = []
@@ -184,7 +188,11 @@ onMounted(() => {
   emitter.on('selectNode', selectNode)
   getData()
 })
-
+onUnmounted(() => {
+  ++connectionVersion
+  ++quotaRequest
+  emitter.off('selectNode', selectNode)
+})
 
 const getData = async () => {
   loading.value = true
@@ -386,6 +394,9 @@ const getLogDirs = async () => {
 
 // ---- Quotas ----
 const quota_data = ref([])
+const quotaReading = ref(false)
+let connectionVersion = 0
+let quotaRequest = 0
 const showQuotaModal = ref(false)
 const quotaLoading = ref(false)
 const quotaForm = ref({
@@ -417,78 +428,67 @@ const quota_columns = [
   },
   {
     title: t('common.action'), key: 'actions', width: 30,
-    render: (row) => h(NButton, {
-      strong: true, secondary: true, type: 'error',
-      onClick: () => deleteQuota(row),
-    }, {default: () => t('common.delete'), icon: () => h(NIcon, null, {default: () => h(DeleteOutlineTwotone)})}),
+    render: (row) => h(NPopconfirm, {onPositiveClick: () => deleteQuota(row)}, {
+      trigger: () => h(NButton, {strong: true, secondary: true, type: 'error', disabled: quotaLoading.value},
+          {default: () => t('common.delete'), icon: () => h(NIcon, null, {default: () => h(DeleteOutlineTwotone)})}),
+      default: () => `${t('common.deleteOk')} ${row.entity}`,
+    }),
   },
 ]
 
 const getQuotas = async () => {
-  loading.value = true
+  const request = ++quotaRequest
+  quotaReading.value = true
   try {
     const res = await GetQuotas()
-    if (res.err !== "") {
-      message.error(res.err, {duration: 5000})
-    } else {
-      quota_data.value = res.results || []
-      activeTab.value = 'Quotas'
-    }
+    if (request !== quotaRequest) return
+    if (res.err) throw new Error(res.err)
+    quota_data.value = res.results || []
   } catch (e) {
-    message.error(e.message, {duration: 5000})
+    if (request === quotaRequest) message.error(e?.message ?? String(e), {duration: 5000})
+  } finally {
+    if (request === quotaRequest) quotaReading.value = false
   }
-  loading.value = false
 }
 
-const addQuota = async () => {
+const runQuotaMutation = async (operation, successKey, onSuccess = () => {}) => {
+  if (quotaLoading.value) return false
+  const version = connectionVersion
   quotaLoading.value = true
   try {
-    const res = await AlterQuota(
-        quotaForm.value.entityType,
-        quotaForm.value.entityName || '',
-        [{key: quotaForm.value.key, value: Number(quotaForm.value.value)}],
-    )
-    if (res.err !== "") {
-      message.error(res.err, {duration: 8000})
-    } else {
-      message.success(t('message.addOk'))
-      showQuotaModal.value = false
-      await getQuotas()
-    }
+    const res = await operation()
+    if (version !== connectionVersion) return false
+    if (res.err) throw new Error(res.err)
+    message.success(t(successKey))
+    onSuccess()
+    await getQuotas()
+    return true
   } catch (e) {
-    message.error(e.message, {duration: 5000})
+    if (version === connectionVersion) message.error(e?.message ?? String(e), {duration: 8000})
+    return false
   } finally {
-    quotaLoading.value = false
+    if (version === connectionVersion) quotaLoading.value = false
   }
 }
 
-const deleteQuota = async (row) => {
-  const vs = row['values'] || {}
-  const ops = Object.keys(vs).map(k => ({key: k, remove: true}))
-  if (ops.length === 0) return
-  // 从 entity 字符串 "user=alice" 解析回类型与名字
-  const comps = String(row['entity']).replace(/[{}]/g, '').split(',').map(x => x.trim()).filter(Boolean)
-  let entityType = 'user'
-  let entityName = ''
-  if (comps.length > 0) {
-    const [etype, ename] = comps[0].split('=')
-    entityType = etype
-    entityName = ename === '<default>' ? '' : ename
+const addQuota = () => {
+  const {entityType, entityName, key, value} = quotaForm.value
+  if (!showQuotaModal.value || !key || !Number.isFinite(value) || value < 0) {
+    message.error(t('message.pleaseInput'), {duration: 5000})
+    return
   }
-  loading.value = true
-  try {
-    const res = await AlterQuota(entityType, entityName, ops)
-    if (res.err !== "") {
-      message.error(res.err, {duration: 8000})
-    } else {
-      message.success(t('common.deleteFinish'))
-      await getQuotas()
-    }
-  } catch (e) {
-    message.error(e.message, {duration: 5000})
-  } finally {
-    loading.value = false
-  }
+  return runQuotaMutation(() => AlterQuota(entityType, entityName || '', [{key, value}]),
+      'message.addOk', () => { showQuotaModal.value = false })
+}
+
+const deleteQuota = (row) => {
+  // The display string is not an identity: names may contain delimiters and
+  // default (null) components are distinct from literal names.
+  if (!quota_data.value.includes(row)) return false
+  const entity = row.entity_components
+  const ops = Object.keys(row.values || {}).map(key => ({key, remove: true}))
+  if (!entity || !Object.keys(entity).length || !ops.length) return false
+  return runQuotaMutation(() => AlterQuotaEntity(entity, ops), 'common.deleteFinish')
 }
 
 const alterNodeConfig = async (node_id, name, value) => {

@@ -98,8 +98,8 @@
 </template>
 <script setup>
 
-import {onMounted, ref, watch, onActivated} from 'vue'
-import emitter, { setConnectName, getConnectName } from "../utils/eventBus";
+import {onMounted, onUnmounted, ref, watch, onActivated} from 'vue'
+import emitter, { getConnectName } from "../utils/eventBus";
 import {NButton, useMessage} from "naive-ui";
 import {renderIcon, renderSelect} from "../utils/common";
 import {SendTwotone} from "@vicons/material";
@@ -120,83 +120,61 @@ const partition = ref(null) // null 表示自动分配分区
 const loading = ref(false)
 const compress = ref()
 let currentConnectName = ''
-
-const refreshTopic = async () => {
-  await getData()
+let connectionVersion = 0
+let topicRequest = 0
+const topicCacheKey = () => 'kafkaKing:producer:topic:' + currentConnectName
+const hasTopic = topic => data.value.some(option => option.value === topic)
+const restoreTopic = () => {
+  if (!currentConnectName) return
+  const saved = localStorage.getItem(topicCacheKey())
+  if (hasTopic(saved)) selectedTopic.value = saved
 }
 
-const selectNode = async (node) => {
+const getData = async () => {
+  if (!currentConnectName) return
+  const request = ++topicRequest
+  try {
+    const res = await GetTopics(false)
+    if (request !== topicRequest) return
+    if (res.err) throw new Error(res.err)
+    data.value = (res.results || []).map(({topic}) => ({label: topic, value: topic}))
+        .sort((a, b) => a.label.localeCompare(b.label))
+    if (!hasTopic(selectedTopic.value)) {
+      selectedTopic.value = null
+      restoreTopic()
+    }
+  } catch (error) {
+    if (request === topicRequest) message.error(error?.message ?? String(error), {duration: 5000})
+  }
+}
+
+const selectNode = node => {
+  ++connectionVersion
+  ++topicRequest
   currentConnectName = node?.name || ''
-  setConnectName(currentConnectName)
   data.value = []
   selectedTopic.value = null
   loading.value = false
-
-  await getData()
+  return getData()
 }
 
 onMounted(() => {
-  console.log('[Producer] onMounted')
   emitter.on('selectNode', selectNode)
-  emitter.on('refreshTopic', refreshTopic)
-
-  getData()
+  emitter.on('refreshTopic', getData)
+  selectNode({name: getConnectName()})
+})
+onUnmounted(() => {
+  ++connectionVersion
+  ++topicRequest
+  emitter.off('selectNode', selectNode)
+  emitter.off('refreshTopic', getData)
 })
 
-// topic 变更时缓存到 localStorage
-watch(selectedTopic, (topic) => {
-  if (currentConnectName && topic) {
-    localStorage.setItem('kafkaKing:producer:topic:' + currentConnectName, topic)
-  }
+watch(selectedTopic, topic => {
+  if (currentConnectName && topic) localStorage.setItem(topicCacheKey(), topic)
 })
-
-// keep-alive 缓存激活时从 localStorage 恢复 topic
-onActivated(() => {
-  const connectName = currentConnectName || getConnectName()
-  console.log('[Producer] onActivated, connectName:', connectName, 'selected:', selectedTopic.value)
-  if (connectName) {
-    const cached = localStorage.getItem('kafkaKing:producer:topic:' + connectName)
-    console.log('[Producer] cached topic:', cached)
-    if (cached) {
-      console.log('[Producer] restoring topic:', cached)
-      selectedTopic.value = cached
-    }
-  }
-})
-
-// 读取topic及分区信息
-const getData = async () => {
-  try {
-    const res = await GetTopics()
-    if (res.err !== "") {
-      message.error(res.err, {duration:  5000})
-    } else {
-      // 排序
-      let data_lst = []
-      if (res.results) {
-        res.results.sort((a, b) => a['topic'] > b['topic'] ? 1 : -1)
-        for (const k in res.results) {
-          data_lst.push({
-            "label": res.results[k]['topic'],
-            "value": res.results[k]['topic']
-          })
-        }
-      }
-      data.value = data_lst
-      // 从缓存恢复上次选的 topic
-      if (currentConnectName && !selectedTopic.value) {
-        const cached = localStorage.getItem('kafkaKing:producer:topic:' + currentConnectName)
-        if (cached) {
-          selectedTopic.value = cached
-        }
-      }
-    }
-  } catch (e) {
-    message.error(e.message, {duration:  5000})
-  }
-
-}
-
+// Topics.vue can stage a selection before navigating to this kept-alive page.
+onActivated(restoreTopic)
 
 // 添加header
 const addHeader = () => {
@@ -213,28 +191,31 @@ const removeHeader = (index) => {
 
 // 发送消息
 const produce = async () => {
-  if (!selectedTopic.value) {
+  if (loading.value) return
+  if (!hasTopic(selectedTopic.value)) {
     message.error(t('message.selectTopic'), {duration:  5000})
     return
   }
 
-  if (!messageContent.value) {
+  if (!messageContent.value || !Number.isSafeInteger(nums.value) || nums.value < 1) {
     message.error(t('message.pleaseInput'), {duration:  5000})
     return
   }
+  const version = connectionVersion
   loading.value = true
   try {
     const res = await Produce(selectedTopic.value, messageKey.value || '', messageContent.value,
         partition.value === null ? -1 : partition.value, nums.value, headers.value, compress.value || '')
-    if (res.err !== "") {
+    if (version !== connectionVersion) return
+    if (res.err) {
       message.error(res.err, {duration:  5000})
     } else {
       message.success(t('message.sendSuccess'))
     }
   } catch (error) {
-    console.error(error)
+    if (version === connectionVersion) message.error(error?.message ?? String(error), {duration: 5000})
   } finally {
-    loading.value = false
+    if (version === connectionVersion) loading.value = false
   }
 }
 
