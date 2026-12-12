@@ -29,6 +29,7 @@ export default {
         topicNotFound: '未在当前列表中找到该主题，请清除搜索过滤后重试',
         noConnToExport: '没有可导出的连接',
         exportConnOk: '已导出 {count} 个连接',
+        exportConnPlaintextTip: '注意：文件中的密码等凭据为明文，请妥善保管，不要随意外传',
         importConnOk: '新增 {imported} 个，更新 {updated} 个，跳过 {skipped} 个',
         deleteOk: '确定删除吗？',
         count: '数量',

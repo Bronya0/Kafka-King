@@ -201,6 +201,7 @@
             <n-form-item :label="t('conn.sasl_mechanism')" path="sasl_mechanism">
               <n-select
                   v-model:value="currentNode.sasl_mechanism"
+                  @update:value="onSaslMechanismChange"
                   :options="sasl_mechanism_options"
                   :placeholder="t('common.check')"
                   filterable
@@ -234,7 +235,8 @@
           </div>
 
           <n-form-item label="kerberos" path="sasl">
-            <n-switch :round="false" checked-value="enable" unchecked-value="disable" v-model:value="currentNode.use_kerberos"/>
+            <n-switch :round="false" checked-value="enable" unchecked-value="disable" v-model:value="currentNode.use_kerberos"
+                      @update:value="onKerberosToggle"/>
           </n-form-item>
 
           <div v-if="currentNode.use_kerberos === 'enable'" style="margin-left: 10px">
@@ -452,6 +454,8 @@ const exportConnects = async () => {
     return
   }
   message.success(t('message.exportConnOk', {count: res.result.count}))
+  // 导出文件包含明文密码，单独提示一次，避免用户随手转发
+  message.warning(t('message.exportConnPlaintextTip'), {duration: 8000})
 }
 
 // 从 YAML/JSON 文件导入连接，同名连接直接更新（保留本地 id）
@@ -486,8 +490,44 @@ const importConnects = async () => {
   }
 }
 
+// 兼容旧配置：use_kerberos 仅表示“当前是否走 Kerberos”，真实认证始终以 sasl_mechanism 为准。
+// 旧版配置没有该字段，或曾把它当纯展示开关，这里统一按认证方式回填，
+// 避免出现“开关开着但实际没用 Kerberos”或“GSSAPI 连接的 keytab 被藏起来”。
+function normalizeConn(node) {
+  node.use_kerberos = (node.sasl === 'enable' && node.sasl_mechanism === 'GSSAPI') ? 'enable' : 'disable'
+  return node
+}
+
+// 记住上一次的非 Kerberos 认证方式，关闭开关时恢复，避免把用户原来的配置抹掉
+let lastSaslMechanism = 'PLAIN'
+
+const onKerberosToggle = (val) => {
+  if (val === 'enable') {
+    if (currentNode.value.sasl_mechanism && currentNode.value.sasl_mechanism !== 'GSSAPI') {
+      lastSaslMechanism = currentNode.value.sasl_mechanism
+    }
+    // Kerberos 走 SASL/GSSAPI，这里同步开 SASL 并切认证方式，开关才真正生效
+    currentNode.value.sasl = 'enable'
+    currentNode.value.sasl_mechanism = 'GSSAPI'
+  } else if (currentNode.value.sasl_mechanism === 'GSSAPI') {
+    currentNode.value.sasl_mechanism = lastSaslMechanism || 'PLAIN'
+  }
+}
+
+const onSaslMechanismChange = (val) => {
+  if (val === 'GSSAPI') {
+    currentNode.value.use_kerberos = 'enable'
+  } else {
+    // 切到非 GSSAPI 时同步关掉开关，避免开关与实际认证方式不一致
+    currentNode.value.use_kerberos = 'disable'
+    if (val) {
+      lastSaslMechanism = val
+    }
+  }
+}
+
 function editNode(node) {
-  currentNode.value = {...node}
+  currentNode.value = normalizeConn({...node})
   isEditing.value = true
   showEditDrawer.value = true
 }

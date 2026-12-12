@@ -12,6 +12,7 @@ export default {
         "topicNotFound": "現在のリストにトピックが見つかりません。検索フィルターを解除して再試行してください",
         "noConnToExport": "エクスポートする接続がありません",
         "exportConnOk": "{count} 件の接続をエクスポートしました",
+        "exportConnPlaintextTip": "注意：ファイル内のパスワードなどの認証情報は平文です。安全に保管し、共有しないでください。",
         "importConnOk": "追加 {imported}、更新 {updated}、スキップ {skipped}",
         "deleteOk": "本当に削除しますか？",
         "count": "数量",

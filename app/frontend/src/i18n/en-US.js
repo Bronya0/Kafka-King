@@ -12,6 +12,7 @@ export default {
         "topicNotFound": "Topic not found in the current list, clear the search filter and retry",
         "noConnToExport": "No connections to export",
         "exportConnOk": "Exported {count} connections",
+        "exportConnPlaintextTip": "Note: the file contains credentials such as passwords in plaintext. Keep it safe and do not share it.",
         "importConnOk": "Added {imported}, updated {updated}, skipped {skipped}",
         "deleteOk": "Are you sure you want to delete?",
         "count": "Quantity",

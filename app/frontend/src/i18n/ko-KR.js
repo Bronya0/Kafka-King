@@ -12,6 +12,7 @@ export default {
         "topicNotFound": "현재 목록에서 토픽을 찾을 수 없습니다. 검색 필터를 지우고 다시 시도하세요",
         "noConnToExport": "내보낼 연결이 없습니다",
         "exportConnOk": "{count}개 연결을 내보냈습니다",
+        "exportConnPlaintextTip": "주의: 파일에 비밀번호 등 자격 증명이 평문으로 저장됩니다. 안전하게 보관하고 공유하지 마세요.",
         "importConnOk": "추가 {imported}, 업데이트 {updated}, 건너뜀 {skipped}",
         "deleteOk": "정말로 삭제하시겠습니까?",
         "count": "수량",
