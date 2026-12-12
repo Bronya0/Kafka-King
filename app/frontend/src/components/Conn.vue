@@ -235,11 +235,10 @@
           </div>
 
           <n-form-item label="kerberos" path="sasl">
-            <n-switch :round="false" checked-value="enable" unchecked-value="disable" v-model:value="currentNode.use_kerberos"
-                      @update:value="onKerberosToggle"/>
+            <n-switch :round="false" checked-value="enable" unchecked-value="disable" v-model:value="kerberosEnabled"/>
           </n-form-item>
 
-          <div v-if="currentNode.use_kerberos === 'enable'" style="margin-left: 10px">
+          <div v-if="kerberosEnabled === 'enable'" style="margin-left: 10px">
             <n-form-item :label="t('conn.kerberos_user_keytab')" path="kerberos_user_keytab">
               <n-flex vertical align="flex-start">
                 <n-button @click="SelectFile('kerberos_user_keytab')">keytab</n-button>
@@ -490,29 +489,26 @@ const importConnects = async () => {
   }
 }
 
-// 兼容旧配置：use_kerberos 仅表示“当前是否走 Kerberos”，真实认证始终以 sasl_mechanism 为准。
-// 旧版配置没有该字段，或曾把它当纯展示开关，这里统一按认证方式回填，
-// 避免出现“开关开着但实际没用 Kerberos”或“GSSAPI 连接的 keytab 被藏起来”。
-function normalizeConn(node) {
-  node.use_kerberos = (node.sasl === 'enable' && node.sasl_mechanism === 'GSSAPI') ? 'enable' : 'disable'
-  return node
-}
-
-// 记住上一次的非 Kerberos 认证方式，关闭开关时恢复，避免把用户原来的配置抹掉
+// 开关状态直接由认证方式推导，旧配置没有 use_kerberos 字段也能正确显示。
+// 只有用户真正拨动开关时才写回该字段，未编辑过的连接保存内容保持原样。
 let lastSaslMechanism = 'PLAIN'
 
-const onKerberosToggle = (val) => {
-  if (val === 'enable') {
-    if (currentNode.value.sasl_mechanism && currentNode.value.sasl_mechanism !== 'GSSAPI') {
-      lastSaslMechanism = currentNode.value.sasl_mechanism
+const kerberosEnabled = computed({
+  get: () => (currentNode.value.sasl === 'enable' && currentNode.value.sasl_mechanism === 'GSSAPI') ? 'enable' : 'disable',
+  set: (val) => {
+    currentNode.value.use_kerberos = val
+    if (val === 'enable') {
+      if (currentNode.value.sasl_mechanism && currentNode.value.sasl_mechanism !== 'GSSAPI') {
+        lastSaslMechanism = currentNode.value.sasl_mechanism
+      }
+      // Kerberos 走 SASL/GSSAPI，这里同步开 SASL 并切认证方式，开关才真正生效
+      currentNode.value.sasl = 'enable'
+      currentNode.value.sasl_mechanism = 'GSSAPI'
+    } else if (currentNode.value.sasl_mechanism === 'GSSAPI') {
+      currentNode.value.sasl_mechanism = lastSaslMechanism || 'PLAIN'
     }
-    // Kerberos 走 SASL/GSSAPI，这里同步开 SASL 并切认证方式，开关才真正生效
-    currentNode.value.sasl = 'enable'
-    currentNode.value.sasl_mechanism = 'GSSAPI'
-  } else if (currentNode.value.sasl_mechanism === 'GSSAPI') {
-    currentNode.value.sasl_mechanism = lastSaslMechanism || 'PLAIN'
   }
-}
+})
 
 const onSaslMechanismChange = (val) => {
   if (val === 'GSSAPI') {
@@ -527,7 +523,7 @@ const onSaslMechanismChange = (val) => {
 }
 
 function editNode(node) {
-  currentNode.value = normalizeConn({...node})
+  currentNode.value = {...node}
   isEditing.value = true
   showEditDrawer.value = true
 }
